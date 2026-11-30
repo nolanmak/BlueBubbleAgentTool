@@ -7,6 +7,7 @@
   bluebubble.py unread [--limit 30]
   bluebubble.py send   <who> [text] [--file PATH ...] [--dry-run]   # gated by write mode
   bluebubble.py mode   [read|hitl|yolo]             # show / change write mode
+  bluebubble.py schedule add|list|cancel|setup|doctor|install-runner|run-due ...
   --json on any command for machine output.
 """
 import argparse, datetime as dt, glob, json, os, re, sqlite3, subprocess, sys, time
@@ -102,9 +103,19 @@ def split_people(who):
 
 
 class Ctx:
-    def __init__(self):
-        self.db = connect()
-        self.names = load_contacts()
+    """chat.db and Contacts are opened on first use, so commands that never read messages
+    (schedule list/cancel/doctor, mode) work without Full Disk Access."""
+    @property
+    def db(self):
+        if not hasattr(self, "_db"):
+            self._db = connect()
+        return self._db
+
+    @property
+    def names(self):
+        if not hasattr(self, "_names"):
+            self._names = load_contacts()
+        return self._names
 
     def name(self, handle):
         return self.names.get(norm(handle)) or handle
@@ -267,17 +278,37 @@ def cmd_unread(ctx, a):
 
 # ---------- write path ----------
 
-def get_mode():
+def load_cfg():
     try:
-        m = json.load(open(CFG)).get("mode")
-        return m if m in MODES else "hitl"
+        with open(CFG) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
     except (OSError, ValueError):
-        return "hitl"
+        return {}
+
+
+def write_json_atomic(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def update_cfg(fn):
+    """Read-modify-write the whole config, so one writer never drops another's keys."""
+    os.makedirs(CFG_DIR, exist_ok=True)
+    c = load_cfg()
+    fn(c)
+    write_json_atomic(CFG, c)
+
+
+def get_mode():
+    m = load_cfg().get("mode")
+    return m if m in MODES else "hitl"
 
 
 def set_mode(m):
-    os.makedirs(CFG_DIR, exist_ok=True)
-    json.dump({"mode": m}, open(CFG, "w"))
+    update_cfg(lambda c: c.__setitem__("mode", m))
 
 
 def osa(script, *args):
@@ -474,6 +505,30 @@ def run_osa(script, *args):
         return None, f"osascript timed out after {SEND_TIMEOUT}s (often a pending macOS Automation prompt)"
 
 
+def deliver(cid, guid, items):
+    """Send items (("text", str) | ("file", path)) in order to chat `cid`/`guid`, confirming each in
+    chat.db. Stops at the first item that isn't confirmed, so nothing is retried blindly.
+    Returns one result dict per attempted item. Does not log; callers do."""
+    results = []
+    for kind, payload in items:
+        start_ns = int((dt.datetime.now(dt.timezone.utc) - EPOCH).total_seconds() * 1e9) - 5 * 10**9
+        if kind == "text":
+            item = "text"
+            rc, err = run_osa(SEND_SCRIPT, payload, guid)
+            status, detail = confirm_in_db(cid, payload, start_ns, CONFIRM_WAIT if rc in (0, None) else 3)
+        else:
+            item = os.path.basename(payload)
+            rc, err = run_osa(SEND_FILE_SCRIPT, stage_file(payload), guid)
+            status, detail = confirm_file_in_db(cid, item, start_ns,
+                                                max(CONFIRM_WAIT, 60) if rc in (0, None) else 3)
+        if status != "confirmed" and err:
+            detail = f"{err}; {detail}"
+        results.append({"item": item, "status": status, "osascript_rc": rc, "detail": detail})
+        if status != "confirmed":
+            break
+    return results
+
+
 def cmd_send(ctx, a):
     mode = get_mode()
     base = {"action": "send", "mode": mode, "who": a.who}
@@ -516,26 +571,8 @@ def cmd_send(ctx, a):
             sys.exit(f"Not sent: approval dialog {status}{': ' + detail if detail else ''}.")
     dialog_s = getattr(human_confirm, "elapsed", None) if mode == "hitl" else None
 
-    # Text first, then each file; stop at the first item that isn't confirmed so nothing
-    # is retried blindly. Every item's outcome is logged.
     items = ([("text", text)] if text.strip() else []) + [("file", f) for f, _ in files]
-    results = []
-    for kind, payload in items:
-        start_ns = int((dt.datetime.now(dt.timezone.utc) - EPOCH).total_seconds() * 1e9) - 5 * 10**9
-        if kind == "text":
-            item = "text"
-            rc, err = run_osa(SEND_SCRIPT, payload, guid)
-            status, detail = confirm_in_db(cid, payload, start_ns, CONFIRM_WAIT if rc in (0, None) else 3)
-        else:
-            item = os.path.basename(payload)
-            rc, err = run_osa(SEND_FILE_SCRIPT, stage_file(payload), guid)
-            status, detail = confirm_file_in_db(cid, item, start_ns,
-                                                max(CONFIRM_WAIT, 60) if rc in (0, None) else 3)
-        if status != "confirmed" and err:
-            detail = f"{err}; {detail}"
-        results.append({"item": item, "status": status, "osascript_rc": rc, "detail": detail})
-        if status != "confirmed":
-            break
+    results = deliver(cid, guid, items)
     overall = results[-1]["status"]
     sent = [r["item"] for r in results if r["status"] == "confirmed"]
     skipped = ["text" if k == "text" else os.path.basename(p) for k, p in items[len(results):]]
@@ -553,6 +590,861 @@ def cmd_send(ctx, a):
     sys.exit(msg)
 
 
+# ---------- scheduling (docs/specs/message-scheduling.md) ----------
+
+PROTOCOL = 1
+RUNNER_LABEL = "com.bluebubble.scheduler"
+REPO_URL = "https://github.com/nolanmak/BlueBubbleAgentTool"
+REMOTE_HOME = "~/BlueBubbleAgentTool"
+REMOTE_SCRIPT = REMOTE_HOME + "/skill/imessage/bluebubble.py"
+PYTHON_CANDIDATES = ("/opt/homebrew/opt/python@3.14/bin/python3.14", "/opt/homebrew/bin/python3", "/usr/bin/python3")
+ID_RE = re.compile(r"^\d{8}-\d{4}-[0-9a-f]{6}$")
+SSH_DEST_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
+PATH_RE = re.compile(r"^~?[A-Za-z0-9_./@-]+$")
+STATES = ("pending", "sending", "sent", "failed", "unconfirmed", "missed", "cancelled")
+FINISHED = ("sent", "failed", "unconfirmed", "missed", "cancelled")
+HEARTBEAT_MAX_S = 5 * 60
+RETENTION_DAYS = 90
+LIST_RECENT_DAYS = 7
+MAX_AHEAD_DAYS = 365
+REMOTE_TIMEOUT = int(os.environ.get("BUBBLE_REMOTE_TIMEOUT", "60"))
+PROBE_WAIT = int(os.environ.get("BUBBLE_PROBE_WAIT", "45"))
+SSH_CMD = os.environ.get("BUBBLE_SSH", "ssh").split()
+LAUNCHCTL = os.environ.get("BUBBLE_LAUNCHCTL", "launchctl").split()
+LAUNCH_AGENTS = os.path.expanduser(os.environ.get("BUBBLE_LAUNCH_AGENTS", "~/Library/LaunchAgents"))
+
+
+class ScheduleError(Exception):
+    def __init__(self, msg, kind=""):
+        super().__init__(msg)
+        self.kind = kind
+
+
+def sched_dir():
+    d = os.path.join(CFG_DIR, "scheduled")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_z(t):
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_z(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def local_zone_name():
+    tz = os.environ.get("TZ")
+    if tz:
+        return tz
+    try:
+        target = os.readlink("/etc/localtime")
+        if "zoneinfo/" in target:
+            return target.split("zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
+def local_zone():
+    name = local_zone_name()
+    if name:
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return dt.datetime.now().astimezone().tzinfo
+
+
+def fmt_local(s):
+    t = parse_z(s).astimezone(local_zone())
+    return t.strftime("%a %b %d %H:%M %Z").strip()
+
+
+def _localize(naive, zone):
+    """Attach `zone` to a wall-clock time. Refuses times that don't exist (DST gap);
+    ambiguous times (DST overlap) take the first occurrence (fold=0)."""
+    t = naive.replace(tzinfo=zone, fold=0)
+    back = t.astimezone(dt.timezone.utc).astimezone(zone)
+    if back.replace(tzinfo=None) != naive:
+        raise ScheduleError(f"{naive:%Y-%m-%d %H:%M} doesn't exist in {zone} (clocks skip it); pick another time.")
+    return t
+
+
+def _clock(s):
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", s.strip().lower())
+    if not m or (m[2] is None and m[3] is None):
+        return None
+    h, mi = int(m[1]), int(m[2] or 0)
+    if m[3]:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if m[3] == "pm" else 0)
+    if h > 23 or mi > 59:
+        return None
+    return h, mi
+
+
+def parse_at(s, now=None, zone=None):
+    """--at text → aware UTC datetime. See spec D7 for the accepted forms."""
+    zone = zone or local_zone()
+    now = (now or utcnow()).astimezone(zone)
+    raw = s.strip()
+    low = raw.lower()
+    m = re.fullmatch(r"\+(\d+)\s*([mhd])", low)
+    if m:
+        n, unit = int(m[1]), m[2]
+        if unit == "d":
+            t = _localize(now.replace(tzinfo=None, fold=0) + dt.timedelta(days=n), zone)
+        else:
+            t = now + dt.timedelta(minutes=n if unit == "m" else 60 * n)
+    elif low.startswith("tomorrow"):
+        c = _clock(low[len("tomorrow"):])
+        if not c:
+            raise ScheduleError(f"Can't read '{s}'. Try 'tomorrow 9am' or 'tomorrow 09:00'.")
+        day = (now + dt.timedelta(days=1)).date()
+        t = _localize(dt.datetime(day.year, day.month, day.day, *c), zone)
+    elif _clock(low):
+        h, mi = _clock(low)
+        day = now.date()
+        t = None
+        for _ in range(2):
+            cand = _localize(dt.datetime(day.year, day.month, day.day, h, mi), zone)
+            if cand > now:
+                t = cand
+                break
+            day = day + dt.timedelta(days=1)
+    else:
+        try:
+            t = dt.datetime.fromisoformat(raw)
+        except ValueError:
+            raise ScheduleError(f"Can't read '{s}'. Use '2026-11-30 09:00', '9am', 'tomorrow 9am' or '+30m'.")
+        t = _localize(t, zone) if t.tzinfo is None else t
+    t = t.astimezone(dt.timezone.utc).replace(microsecond=0)
+    if t <= now:
+        raise ScheduleError(f"{fmt_local(iso_z(t))} is in the past.")
+    if t > now + dt.timedelta(days=MAX_AHEAD_DAYS):
+        raise ScheduleError(f"{fmt_local(iso_z(t))} is more than {MAX_AHEAD_DAYS} days away.")
+    return t
+
+
+def new_entry_id(send_at):
+    import secrets
+    return f"{send_at.astimezone(dt.timezone.utc):%Y%m%d-%H%M}-{secrets.token_hex(3)}"
+
+
+def sched_cfg():
+    sc = load_cfg().get("schedule") or {}
+    return sc if isinstance(sc, dict) else {}
+
+
+def late_grace():
+    try:
+        return dt.timedelta(minutes=int(sched_cfg().get("late_grace_minutes", 60)))
+    except (TypeError, ValueError):
+        return dt.timedelta(minutes=60)
+
+
+def resolve_target(name):
+    """Returns ("local", None) or (name, target-config). Validates every value that goes on argv."""
+    sc = sched_cfg()
+    name = name or sc.get("default_target") or "local"
+    if name == "local":
+        return "local", None
+    t = (sc.get("targets") or {}).get(name)
+    if not isinstance(t, dict):
+        raise ScheduleError(f"No schedule target '{name}'. Set one up with `bluebubble.py schedule setup {name}`.")
+    if not SSH_DEST_RE.match(str(t.get("ssh", ""))):
+        raise ScheduleError(f"Target '{name}': bad ssh destination {t.get('ssh')!r}.")
+    for k in ("python", "bluebubble"):
+        if not PATH_RE.match(str(t.get(k, ""))):
+            raise ScheduleError(f"Target '{name}': bad {k} path {t.get(k)!r}.")
+    return name, t
+
+
+# --- queue (always the queue of the Mac this runs on) ---
+
+class FileLock:
+    def __init__(self, name, blocking=True, timeout=10):
+        self.path = os.path.join(sched_dir(), name)
+        self.blocking, self.timeout = blocking, timeout
+
+    def __enter__(self):
+        import fcntl
+        self.f = open(self.path, "a")
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if not self.blocking:
+                    self.f.close()
+                    raise
+                if time.time() >= deadline:
+                    self.f.close()
+                    raise ScheduleError("Schedule queue is busy; try again.")
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        import fcntl
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def entry_path(eid):
+    if not ID_RE.match(eid or ""):
+        raise ScheduleError(f"Not a schedule id: {eid!r}")
+    return os.path.join(sched_dir(), eid + ".json")
+
+
+def read_entry(eid):
+    try:
+        with open(entry_path(eid)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def write_entry(e):
+    write_json_atomic(entry_path(e["id"]), e)
+
+
+def set_state(e, state, **extra):
+    now = iso_z(utcnow())
+    e.update(extra)
+    e["state"] = state
+    e.setdefault("history", []).append({"time": now, "state": state})
+    return e
+
+
+def all_entries():
+    out = []
+    for fn in sorted(os.listdir(sched_dir())):
+        if not fn.endswith(".json") or not ID_RE.match(fn[:-5]):
+            continue
+        try:
+            with open(os.path.join(sched_dir(), fn)) as f:
+                e = json.load(f)
+            if not isinstance(e, dict) or e.get("state") not in STATES:
+                raise ValueError("bad entry")
+            out.append(e)
+        except (OSError, ValueError) as ex:
+            print(f"skipping unreadable schedule entry {fn}: {ex}", file=sys.stderr)
+    return out
+
+
+def finished_at(e):
+    for h in reversed(e.get("history") or []):
+        if h.get("state") in FINISHED:
+            return parse_z(h["time"])
+    return None
+
+
+ENTRY_FIELDS = ("id", "send_at", "created_at", "created_tz", "who", "to", "guid", "service", "text",
+                "approved_by", "origin")
+
+
+def q_enqueue(entry):
+    """Add a pending entry. Idempotent on id. Returns (id, created?)."""
+    if get_mode() == "read":
+        raise ScheduleError("Write mode is 'read' on this Mac: scheduling is disabled here.")
+    if not isinstance(entry, dict):
+        raise ScheduleError("entry must be an object")
+    e = {k: entry.get(k) for k in ENTRY_FIELDS}
+    entry_path(e["id"])
+    if entry.get("files"):
+        raise ScheduleError("Attachments can't be scheduled yet.")
+    if not (isinstance(e["text"], str) and e["text"].strip()):
+        raise ScheduleError("Refusing to schedule an empty message.")
+    if not (isinstance(e["guid"], str) and e["guid"]):
+        raise ScheduleError("entry has no chat guid")
+    try:
+        send_at = parse_z(e["send_at"])
+    except (TypeError, ValueError, AttributeError):
+        raise ScheduleError(f"bad send_at {e['send_at']!r}")
+    if send_at < utcnow() - late_grace():
+        raise ScheduleError(f"{fmt_local(e['send_at'])} is already past the late-send window.")
+    with FileLock(".queue.lock"):
+        if read_entry(e["id"]) is not None:
+            return e["id"], False
+        e.update(state="pending", result=None, history=[{"time": iso_z(utcnow()), "state": "pending"}])
+        write_entry(e)
+    return e["id"], True
+
+
+def q_list(show_all=False):
+    cutoff = utcnow() - dt.timedelta(days=LIST_RECENT_DAYS)
+    out, problems = [], 0
+    for e in all_entries():
+        fin = finished_at(e) if e["state"] in FINISHED else None
+        if fin and fin >= cutoff and e["state"] in ("failed", "missed", "unconfirmed"):
+            problems += 1
+        if show_all or e["state"] in ("pending", "sending") or (fin and fin >= cutoff):
+            out.append(e)
+    out.sort(key=lambda e: e["send_at"])
+    return out, problems
+
+
+def q_cancel(eid):
+    with FileLock(".queue.lock"):
+        e = read_entry(eid)
+        if e is None:
+            raise ScheduleError(f"No scheduled message {eid}.")
+        if e["state"] == "sending":
+            raise ScheduleError(f"{eid} is already sending; it can't be cancelled.")
+        if e["state"] != "pending":
+            raise ScheduleError(f"{eid} is already {e['state']}.")
+        write_entry(set_state(e, "cancelled"))
+    return e
+
+
+# --- runner ---
+
+def heartbeat_path():
+    return os.path.join(sched_dir(), ".heartbeat")
+
+
+def heartbeat_age():
+    """Seconds since the runner last ran on this Mac, or None if it never has."""
+    try:
+        with open(heartbeat_path()) as f:
+            return max(0, (utcnow() - parse_z(json.load(f)["time"])).total_seconds())
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def map_result(results):
+    """deliver() results for one text → (entry state, result)."""
+    r = results[-1] if results else {"status": "unconfirmed", "osascript_rc": None, "detail": "nothing attempted"}
+    if r["status"] == "confirmed":
+        return "sent", r
+    if r["status"] == "error":
+        return "failed", r
+    if r.get("osascript_rc") not in (0, None):
+        return "failed", r
+    return "unconfirmed", r
+
+
+def chat_rowid(guid):
+    db = connect()
+    try:
+        row = db.execute("select ROWID from chat where guid=? order by ROWID desc limit 1", (guid,)).fetchone()
+    finally:
+        db.close()
+    return row[0] if row else None
+
+
+def run_probe():
+    out = {"time": iso_z(utcnow()), "python": sys.executable, "fda_ok": False, "automation_ok": False, "detail": ""}
+    try:
+        db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+        db.execute("select ROWID from message limit 1").fetchall()
+        db.close()
+        out["fda_ok"] = True
+    except sqlite3.Error as e:
+        out["detail"] += f"chat.db: {e}. "
+    try:
+        r = subprocess.run(["osascript", "-e", 'tell application "Messages" to get name'],
+                           capture_output=True, text=True, timeout=10)
+        out["automation_ok"] = r.returncode == 0
+        if r.returncode:
+            out["detail"] += f"Automation: {r.stderr.strip()}"
+    except subprocess.TimeoutExpired:
+        out["detail"] += "Automation: osascript hung (permission prompt nobody can answer?)"
+    write_json_atomic(os.path.join(sched_dir(), ".probe-result.json"), out)
+
+
+def run_due(deliver_fn=None, now_fn=utcnow):
+    deliver_fn = deliver_fn or (lambda cid, guid, text: deliver(cid, guid, [("text", text)]))
+    try:
+        run_lock = FileLock(".run.lock", blocking=False).__enter__()
+    except BlockingIOError:
+        return {"skipped": "another run is in progress"}
+    summary = {"sent": [], "failed": [], "unconfirmed": [], "missed": [], "held": []}
+    try:
+        entries = all_entries()
+        write_json_atomic(heartbeat_path(), {"time": iso_z(now_fn()), "python": sys.executable,
+                                             "protocol": PROTOCOL,
+                                             "pending_count": sum(e["state"] == "pending" for e in entries)})
+        req = os.path.join(sched_dir(), ".probe-request")
+        if os.path.exists(req):
+            os.remove(req)
+            run_probe()
+        # Only one runner exists (run lock), so a `sending` entry was left by a run that died mid-send.
+        for e in entries:
+            if e["state"] == "sending":
+                with FileLock(".queue.lock"):
+                    cur = read_entry(e["id"])
+                    if cur and cur["state"] == "sending":
+                        write_entry(set_state(cur, "unconfirmed", result={
+                            "status": "unconfirmed", "osascript_rc": None,
+                            "detail": "runner stopped mid-send; check `bluebubble.py read` before re-sending"}))
+                        summary["unconfirmed"].append(e["id"])
+        mode, grace = get_mode(), late_grace()
+        for e in sorted(entries, key=lambda e: e["send_at"]):
+            if e["state"] != "pending":
+                continue
+            now = now_fn()
+            send_at = parse_z(e["send_at"])
+            if send_at > now:
+                continue
+            with FileLock(".queue.lock"):
+                cur = read_entry(e["id"])
+                if not cur or cur["state"] != "pending":
+                    continue
+                if now - send_at > grace:
+                    write_entry(set_state(cur, "missed", result={"status": "missed", "osascript_rc": None,
+                                                                 "detail": f"found {int((now - send_at).total_seconds() // 60)} min late"}))
+                    log_attempt(action="scheduled-send", id=cur["id"], to=cur.get("to"), status="missed")
+                    summary["missed"].append(cur["id"])
+                    continue
+                if mode == "read":
+                    summary["held"].append(cur["id"])
+                    continue
+                write_entry(set_state(cur, "sending"))
+            cid = chat_rowid(cur["guid"])
+            if cid is None:
+                state, res = "failed", {"status": "error", "osascript_rc": None, "detail": "chat not found on this Mac"}
+            else:
+                state, res = map_result(deliver_fn(cid, cur["guid"], cur["text"]))
+            with FileLock(".queue.lock"):
+                cur = read_entry(e["id"]) or cur
+                write_entry(set_state(cur, state, result=res))
+            log_attempt(action="scheduled-send", id=cur["id"], to=cur.get("to"), guid=cur["guid"],
+                        text=cur["text"], status=state, detail=res.get("detail"), osascript_rc=res.get("osascript_rc"))
+            summary[state].append(cur["id"])
+        cutoff = now_fn() - dt.timedelta(days=RETENTION_DAYS)
+        for e in entries:
+            fin = finished_at(e) if e["state"] in FINISHED else None
+            if fin and fin < cutoff:
+                with FileLock(".queue.lock"):
+                    try:
+                        os.remove(entry_path(e["id"]))
+                    except FileNotFoundError:
+                        pass
+    finally:
+        run_lock.__exit__(None, None, None)
+    return summary
+
+
+# --- runner install + doctor ---
+
+def default_python():
+    for p in PYTHON_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return sys.executable
+
+
+def launchctl(*args):
+    try:
+        r = subprocess.run([*LAUNCHCTL, *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def gui_domain():
+    return f"gui/{os.getuid()}"
+
+
+def install_runner(python=None):
+    import plistlib
+    python = python or default_python()
+    if not os.path.exists(python):
+        raise ScheduleError(f"No python at {python}.")
+    rc, out = launchctl("print", gui_domain())
+    if rc != 0:
+        raise ScheduleError("No GUI login session for this user. Log in on this Mac's screen "
+                            "(or turn on auto-login), then re-run.")
+    os.makedirs(LAUNCH_AGENTS, exist_ok=True)
+    plist = os.path.join(LAUNCH_AGENTS, RUNNER_LABEL + ".plist")
+    log = os.path.expanduser("~/Library/Logs/bluebubble-scheduler.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    env = {"HOME": os.path.expanduser("~"), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}
+    for k in ("BUBBLE_CONFIG_DIR", "BUBBLE_DB", "BUBBLE_ADDRESSBOOK"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    with open(plist, "wb") as f:
+        plistlib.dump({"Label": RUNNER_LABEL,
+                       "ProgramArguments": [python, os.path.abspath(__file__), "schedule", "run-due"],
+                       "StartInterval": 30, "RunAtLoad": True, "EnvironmentVariables": env,
+                       "StandardOutPath": log, "StandardErrorPath": log}, f)
+    launchctl("bootout", f"{gui_domain()}/{RUNNER_LABEL}")
+    rc, out = launchctl("bootstrap", gui_domain(), plist)
+    if rc != 0:
+        raise ScheduleError(f"launchctl bootstrap failed: {out}")
+    if not os.path.exists(CFG):
+        update_cfg(lambda c: c.setdefault("mode", "hitl"))
+    return {"plist": plist, "python": python}
+
+
+def doctor_checks(probe=True):
+    checks = [{"check": "protocol", "status": "ok", "detail": f"protocol {PROTOCOL}"}]
+    rc, _ = launchctl("print", f"{gui_domain()}/{RUNNER_LABEL}")
+    checks.append({"check": "runner loaded", "status": "ok" if rc == 0 else "fail",
+                   "detail": "" if rc == 0 else "run `schedule install-runner` (needs a GUI login on this Mac)"})
+    age = heartbeat_age()
+    alive = age is not None and age <= HEARTBEAT_MAX_S
+    checks.append({"check": "runner alive", "status": "ok" if alive else "fail",
+                   "detail": (f"last ran {int(age)}s ago" if age is not None else "never ran")
+                   + ("" if alive else "; see ~/Library/Logs/bluebubble-scheduler.log")})
+    if probe and rc == 0:
+        res_path = os.path.join(sched_dir(), ".probe-result.json")
+        started = utcnow()
+        open(os.path.join(sched_dir(), ".probe-request"), "w").close()
+        launchctl("kickstart", f"{gui_domain()}/{RUNNER_LABEL}")
+        res = None
+        deadline = time.time() + PROBE_WAIT
+        while time.time() < deadline:
+            try:
+                with open(res_path) as f:
+                    r = json.load(f)
+                if parse_z(r["time"]) >= started - dt.timedelta(seconds=1):
+                    res = r
+                    break
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(1)
+        if res is None:
+            checks.append({"check": "permissions", "status": "fail", "detail": "runner didn't answer the probe"})
+        else:
+            for key, label in (("fda_ok", "Full Disk Access"), ("automation_ok", "Automation → Messages")):
+                checks.append({"check": label, "status": "ok" if res[key] else "fail",
+                               "detail": "" if res[key] else f"grant it to {res['python']} at this Mac's screen. {res['detail']}"})
+    try:
+        auto = subprocess.run(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"],
+                              capture_output=True, text=True, timeout=10).returncode == 0
+        pm = subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"autorestart\s+(\d)", pm)
+        restart = bool(m and m[1] == "1")
+    except (OSError, subprocess.TimeoutExpired):
+        auto = restart = False
+    missing = [n for n, ok in (("auto-login (System Settings → Users & Groups)", auto),
+                               ("restart after power failure (`sudo pmset -a autorestart 1`)", restart)) if not ok]
+    checks.append({"check": "survives reboot", "status": "ok" if not missing else "warn",
+                   "detail": "" if not missing else "turn on " + " and ".join(missing)})
+    return checks
+
+
+# --- remote ops (run over SSH on the sending Mac; spec D1, D4) ---
+
+def remote_reply(**kw):
+    print(json.dumps({"protocol": PROTOCOL, **kw}, ensure_ascii=False))
+
+
+def cmd_schedule_remote(ctx, a):
+    if not os.environ.get("SSH_CONNECTION"):
+        sys.exit("schedule remote is only for calls over SSH from another Mac; use `schedule add/list/cancel`.")
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(req, dict):
+            raise ValueError("request must be an object")
+    except ValueError as e:
+        return remote_reply(ok=False, error=f"bad request: {e}")
+    if req.get("protocol") != PROTOCOL:
+        return remote_reply(ok=False, error=f"protocol mismatch (this Mac speaks {PROTOCOL})")
+    try:
+        if a.op == "preview":
+            who = req.get("who")
+            if not isinstance(who, str) or not who.strip():
+                raise ScheduleError("no recipient")
+            try:
+                cid, guid, svc = resolve_one_chat(ctx, who)
+            except SystemExit as e:
+                raise ScheduleError(str(e.code))
+            return remote_reply(ok=True, to=ctx.chat_label(cid), guid=guid, service=svc,
+                                heartbeat_age=heartbeat_age(), mode=get_mode())
+        if a.op == "enqueue":
+            eid, created = q_enqueue(req.get("entry"))
+            return remote_reply(ok=True, id=eid, created=created)
+        if a.op == "list":
+            entries, problems = q_list(bool(req.get("all")))
+            return remote_reply(ok=True, entries=entries, problems=problems)
+        if a.op == "cancel":
+            e = q_cancel(str(req.get("id", "")))
+            return remote_reply(ok=True, id=e["id"])
+        if a.op == "doctor":
+            return remote_reply(ok=True, checks=doctor_checks())
+    except ScheduleError as e:
+        return remote_reply(ok=False, error=str(e))
+
+
+def remote_call(name, t, op, payload, timeout=None):
+    cmd = [*SSH_CMD, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=10",
+           "-o", "ServerAliveCountMax=3", t["ssh"], t["python"], t["bluebubble"], "schedule", "remote", op]
+    try:
+        r = subprocess.run(cmd, input=json.dumps({"protocol": PROTOCOL, **payload}, ensure_ascii=False),
+                           capture_output=True, text=True, timeout=timeout or REMOTE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ScheduleError(f"{name} didn't answer within {timeout or REMOTE_TIMEOUT}s.", "timeout")
+    if r.returncode == 255:
+        raise ScheduleError(f"Can't reach {name} over ssh: {r.stderr.strip()[-300:]}", "unreachable")
+    try:
+        resp = json.loads(r.stdout.strip().splitlines()[-1])
+        if not isinstance(resp, dict):
+            raise ValueError
+    except (ValueError, IndexError):
+        raise ScheduleError(f"bluebubble on {name} is missing or broken; run `bluebubble.py schedule setup {name}`. "
+                            f"({(r.stderr or r.stdout).strip()[-300:]})", "broken")
+    if resp.get("protocol") != PROTOCOL:
+        raise ScheduleError(f"bluebubble on {name} is a different version; run `bluebubble.py schedule setup {name}`.",
+                            "protocol")
+    if not resp.get("ok"):
+        raise ScheduleError(f"{name}: {resp.get('error')}", "refused")
+    return resp
+
+
+def runner_dead_msg(where, age):
+    if age is None:
+        return f"The scheduler on {where} has never run. Run `bluebubble.py schedule doctor{'' if where == 'this Mac' else ' --on ' + where}`."
+    return (f"The scheduler on {where} hasn't run for {int(age // 60)} min, so a scheduled text wouldn't go out. "
+            f"Run `bluebubble.py schedule doctor{'' if where == 'this Mac' else ' --on ' + where}`.")
+
+
+# --- user commands ---
+
+def cmd_schedule_add(ctx, a):
+    mode = get_mode()
+    base = {"action": "schedule-add", "mode": mode, "who": a.who}
+    try:
+        name, t = resolve_target(a.on)
+        base["target"] = name
+        if mode == "read":
+            log_attempt(**base, status="refused", detail="read mode")
+            sys.exit("Write mode is 'read': scheduling is disabled. The user can enable it with `bluebubble.py mode hitl`.")
+        if a.file:
+            raise ScheduleError("Attachments can't be scheduled yet; schedule the text and send the file separately.")
+        text = (a.text or "").replace("\\n", "\n")
+        if not text.strip():
+            raise ScheduleError("Refusing to schedule an empty message.")
+        send_at = parse_at(a.at)
+        eid = new_entry_id(send_at)
+        if name == "local":
+            if a.who.startswith("any;"):
+                row = ctx.db.execute("select ROWID, guid, service_name from chat where guid=?", (a.who,)).fetchone()
+                if not row:
+                    raise ScheduleError(f"No chat with guid {a.who}")
+                cid, guid, svc = row
+            else:
+                cid, guid, svc = resolve_one_chat(ctx, a.who)
+            to, age, where = ctx.chat_label(cid), heartbeat_age(), "this Mac"
+        else:
+            try:
+                pv = remote_call(name, t, "preview", {"who": a.who})
+            except ScheduleError as e:
+                if "No 1:1 chat" in str(e) or "No group" in str(e):
+                    raise ScheduleError(f"{e}\n'{a.who}' wasn't found on {name}; send by phone number, or use --on local.")
+                raise
+            to, guid, svc, age, where = pv["to"], pv["guid"], pv["service"], pv.get("heartbeat_age"), name
+    except ScheduleError as e:
+        log_attempt(**base, status="error", detail=str(e))
+        sys.exit(str(e))
+    import socket
+    entry = {"id": eid, "send_at": iso_z(send_at), "created_at": iso_z(utcnow()),
+             "created_tz": local_zone_name() or dt.datetime.now().astimezone().strftime("%z"),
+             "who": a.who, "to": to, "guid": guid, "service": svc, "text": text,
+             "approved_by": mode, "origin": socket.gethostname()}
+    base.update(id=eid, to=to, guid=guid, text=text, send_at=entry["send_at"])
+    when = fmt_local(entry["send_at"])
+    summary = f"To: {to} ({svc})\nWhen: {when}\nFrom: {'this Mac' if name == 'local' else name}\n\n{text}"
+    if a.dry_run:
+        if a.json:
+            print(json.dumps({"dry_run": True, "target": name, **entry}, ensure_ascii=False, indent=1))
+        else:
+            print(f"[dry-run, mode={mode}] would schedule ->\n{summary}")
+        return
+    if age is None or age > HEARTBEAT_MAX_S:
+        msg = runner_dead_msg(where, age)
+        log_attempt(**base, status="error", detail=msg)
+        sys.exit(msg)
+    if mode == "hitl":
+        status, detail = human_confirm("Claude wants to schedule an iMessage", summary, ok="Schedule")
+        if status != "approved":
+            log_attempt(**base, status=status, detail=detail, dialog_s=human_confirm.elapsed)
+            sys.exit(f"Not scheduled: approval dialog {status}{': ' + detail if detail else ''}.")
+    try:
+        if name == "local":
+            q_enqueue(entry)
+        else:
+            try:
+                remote_call(name, t, "enqueue", {"entry": entry})
+            except ScheduleError as e:
+                if e.kind == "unreachable":
+                    remote_call(name, t, "enqueue", {"entry": entry})  # same id: can't double-queue
+                else:
+                    raise
+    except ScheduleError as e:
+        kind = e.kind
+        msg = str(e)
+        if kind in ("timeout", "unreachable"):
+            msg += f"\nIt may have been queued anyway; check `bluebubble.py schedule list --on {name}` before retrying."
+        log_attempt(**base, status="error", detail=msg)
+        sys.exit(msg)
+    log_attempt(**base, status="queued")
+    if a.json:
+        print(json.dumps({"id": eid, "target": name, "send_at": entry["send_at"], "to": to}, ensure_ascii=False))
+    else:
+        print(f"Scheduled {eid}: {to} at {when} from {'this Mac' if name == 'local' else name}.")
+
+
+def print_entries(entries, problems, where):
+    if problems:
+        print(f"⚠ {problems} scheduled message(s) failed, were missed or are unconfirmed in the last "
+              f"{LIST_RECENT_DAYS} days (see below / sent.log on {where}).")
+    if not entries:
+        print("No scheduled messages.")
+    for e in entries:
+        text = e["text"].replace("\n", " ⏎ ")
+        text = text[:60] + ("…" if len(text) > 60 else "")
+        detail = ""
+        if e["state"] in ("failed", "unconfirmed", "missed") and e.get("result"):
+            detail = f"  ({e['result'].get('detail')})"
+        print(f"{e['id']}  {fmt_local(e['send_at'])}  {e['state']:<11} {e.get('to')}: {text}{detail}")
+
+
+def cmd_schedule_list(ctx, a):
+    try:
+        name, t = resolve_target(a.on)
+        if name == "local":
+            entries, problems = q_list(a.all)
+        else:
+            r = remote_call(name, t, "list", {"all": bool(a.all)})
+            entries, problems = r["entries"], r["problems"]
+    except ScheduleError as e:
+        sys.exit(str(e))
+    if a.json:
+        print(json.dumps({"target": name, "problems": problems, "entries": entries}, ensure_ascii=False, indent=1))
+    else:
+        print_entries(entries, problems, "this Mac" if name == "local" else name)
+
+
+def cmd_schedule_cancel(ctx, a):
+    try:
+        if not ID_RE.match(a.id):
+            raise ScheduleError(f"Not a schedule id: {a.id!r}")
+        name, t = resolve_target(a.on)
+        if name == "local":
+            q_cancel(a.id)
+        else:
+            remote_call(name, t, "cancel", {"id": a.id})
+    except ScheduleError as e:
+        sys.exit(str(e))
+    log_attempt(action="schedule-cancel", id=a.id, target=name, status="cancelled")
+    print(json.dumps({"id": a.id, "cancelled": True}) if a.json else f"Cancelled {a.id}.")
+
+
+def print_checks(checks, where):
+    marks = {"ok": "✓", "warn": "!", "fail": "✗"}
+    print(f"Scheduler on {where}:")
+    for c in checks:
+        print(f"  {marks.get(c['status'], '?')} {c['check']}{': ' + c['detail'] if c.get('detail') else ''}")
+
+
+def cmd_schedule_doctor(ctx, a):
+    try:
+        name, t = resolve_target(a.on)
+        if name == "local":
+            checks = doctor_checks()
+        else:
+            checks = [{"check": "ssh", "status": "ok", "detail": t["ssh"]}]
+            checks += remote_call(name, t, "doctor", {}, timeout=REMOTE_TIMEOUT + PROBE_WAIT)["checks"]
+    except ScheduleError as e:
+        if a.json:
+            print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(str(e))
+    if a.json:
+        print(json.dumps({"target": name, "checks": checks}, ensure_ascii=False, indent=1))
+    else:
+        print_checks(checks, "this Mac" if name == "local" else name)
+    if any(c["status"] == "fail" for c in checks):
+        sys.exit(1)
+
+
+def cmd_schedule_install_runner(ctx, a):
+    try:
+        r = install_runner(a.python)
+    except ScheduleError as e:
+        sys.exit(str(e))
+    print(json.dumps(r) if a.json else f"Runner installed: {r['plist']} (python {r['python']}).")
+
+
+def cmd_schedule_run_due(ctx, a):
+    s = run_due()
+    if a.json or any(s.get(k) for k in s):
+        print(json.dumps({"time": iso_z(utcnow()), **s}))
+
+
+def ssh_run(dest, script, timeout=300):
+    try:
+        r = subprocess.run([*SSH_CMD, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", dest, script],
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ScheduleError(f"{dest} didn't answer within {timeout}s.")
+    if r.returncode == 255:
+        raise ScheduleError(f"Can't reach {dest} over ssh: {r.stderr.strip()[-300:]}")
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def cmd_schedule_setup(ctx, a):
+    name = a.target
+    dest = a.ssh or name
+    try:
+        if name == "local" or not re.match(r"^[A-Za-z0-9_-]+$", name):
+            raise ScheduleError(f"Bad target name {name!r} (letters, digits, - and _; not 'local').")
+        if not SSH_DEST_RE.match(dest):
+            raise ScheduleError(f"Bad ssh destination {dest!r}.")
+        if a.python and not PATH_RE.match(a.python):
+            raise ScheduleError(f"Bad python path {a.python!r}.")
+        cands = [a.python] if a.python else list(PYTHON_CANDIDATES)
+        rc, out, err = ssh_run(dest, "command -v git >/dev/null || { echo NOGIT; exit 3; }; "
+                                     "for p in " + " ".join(cands) + "; do [ -x \"$p\" ] && { echo \"$p\"; exit 0; }; done; "
+                                     "echo NOPYTHON; exit 3")
+        if out == "NOGIT":
+            raise ScheduleError(f"git isn't installed on {dest} (try `xcode-select --install` there).")
+        if rc != 0 or not out.startswith("/"):
+            raise ScheduleError(f"No python found on {dest} (looked for {', '.join(cands)}).")
+        python = out.splitlines()[-1]
+        print(f"[1/5] {dest}: git ok, python {python}")
+        rc, out, err = ssh_run(dest, f"if [ -d {REMOTE_HOME}/.git ]; then cd {REMOTE_HOME} && "
+                                     f"if [ -n \"$(git status --porcelain)\" ]; then echo DIRTY; exit 3; fi && "
+                                     f"git pull -q --ff-only && echo UPDATED; "
+                                     f"else git clone -q {REPO_URL} {REMOTE_HOME} && echo CLONED; fi")
+        if out == "DIRTY":
+            raise ScheduleError(f"{REMOTE_HOME} on {dest} has local changes; commit or discard them first.")
+        if rc != 0:
+            raise ScheduleError(f"Couldn't clone/update on {dest}: {err or out}")
+        print(f"[2/5] {REMOTE_HOME} {out.lower()}")
+        rc, out, err = ssh_run(dest, f"{python} {REMOTE_SCRIPT} schedule install-runner --python {python}")
+        if rc != 0:
+            raise ScheduleError(f"install-runner on {dest} failed: {err or out}")
+        print(f"[3/5] {out}")
+
+        def put(c):
+            sc = c.setdefault("schedule", {})
+            sc.setdefault("targets", {})[name] = {"ssh": dest, "python": python, "bluebubble": REMOTE_SCRIPT}
+            sc.setdefault("default_target", name)
+        update_cfg(put)
+        print(f"[4/5] target '{name}' saved (default target: {sched_cfg().get('default_target')})")
+        time.sleep(2)
+        name_, t = resolve_target(name)
+        checks = [{"check": "ssh", "status": "ok", "detail": dest}]
+        checks += remote_call(name, t, "doctor", {}, timeout=REMOTE_TIMEOUT + PROBE_WAIT)["checks"]
+    except ScheduleError as e:
+        sys.exit(str(e))
+    print("[5/5] doctor:")
+    print_checks(checks, name)
+    if any(c["status"] == "fail" for c in checks):
+        sys.exit(1)
+
+
 def main():
     p = argparse.ArgumentParser(description="iMessage access for agents")
     p.add_argument("--json", action="store_true")
@@ -565,10 +1457,32 @@ def main():
     w.add_argument("--file", action="append", metavar="PATH", help="attach a file (repeatable)")
     w.add_argument("--dry-run", action="store_true")
     mo = sp.add_parser("mode"); mo.add_argument("new", nargs="?", choices=MODES)
-    for x in (c, r, s, u, w, mo):
+    sc = sp.add_parser("schedule", help="send a text later, from this Mac or an always-on one")
+    ssp = sc.add_subparsers(dest="scmd", required=True,
+                             metavar="{add,list,cancel,setup,doctor,install-runner,run-due}")
+    sa = ssp.add_parser("add"); sa.add_argument("who"); sa.add_argument("text")
+    sa.add_argument("--at", required=True, help="'2026-11-30 09:00', '9am', 'tomorrow 9am', '+30m', '+1d'")
+    sa.add_argument("--on", help="target: local or a name from `schedule setup`")
+    sa.add_argument("--file", action="append", metavar="PATH", help=argparse.SUPPRESS)
+    sa.add_argument("--dry-run", action="store_true")
+    sl = ssp.add_parser("list"); sl.add_argument("--on"); sl.add_argument("--all", action="store_true")
+    sx = ssp.add_parser("cancel"); sx.add_argument("id"); sx.add_argument("--on")
+    su = ssp.add_parser("setup"); su.add_argument("target"); su.add_argument("--ssh"); su.add_argument("--python")
+    sd = ssp.add_parser("doctor"); sd.add_argument("--on")
+    si = ssp.add_parser("install-runner"); si.add_argument("--python")
+    srd = ssp.add_parser("run-due")
+    sr = ssp.add_parser("remote"); sr.add_argument("op", choices=("preview", "enqueue", "list", "cancel", "doctor"))
+    for x in (c, r, s, u, w, mo, sa, sl, sx, su, sd, si, srd, sr):
         x.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     a = p.parse_args()
-    {"chats": cmd_chats, "read": cmd_read, "search": cmd_search, "unread": cmd_unread, "send": cmd_send, "mode": cmd_mode}[a.cmd](Ctx(), a)
+    if a.cmd == "schedule":
+        fn = {"add": cmd_schedule_add, "list": cmd_schedule_list, "cancel": cmd_schedule_cancel,
+              "setup": cmd_schedule_setup, "doctor": cmd_schedule_doctor, "install-runner": cmd_schedule_install_runner,
+              "run-due": cmd_schedule_run_due, "remote": cmd_schedule_remote}[a.scmd]
+    else:
+        fn = {"chats": cmd_chats, "read": cmd_read, "search": cmd_search, "unread": cmd_unread, "send": cmd_send,
+              "mode": cmd_mode}[a.cmd]
+    fn(Ctx(), a)
 
 
 if __name__ == "__main__":
