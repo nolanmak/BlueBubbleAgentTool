@@ -23,6 +23,9 @@ bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send   "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
 bluebubble.py mode   [read|hitl|yolo]                   # show / change write mode
+bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--on <target>] [--dry-run]
+bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
+bluebubble.py schedule setup <target> [--ssh DEST]      # use an always-on Mac as the sender
 bluebubble.py --json <command> ...                      # structured output for agents
 ```
 
@@ -35,6 +38,30 @@ bluebubble.py send "Grace" "here's the deck" --file ~/Downloads/deck.pdf --file 
 ```
 
 Messages can't read files from most folders (the send fails with error 25), so each file is first copied into `~/Library/Messages/Attachments/bluebubble/`; the copy is kept because the sent message points at it. The approval dialog lists every file. The text goes first, then each file, and each one counts as sent only once its transfer completes in `chat.db`. If an item fails, the rest are not attempted and the log records which ones went out. Limit: 100 MB per file.
+
+## Scheduling
+
+```bash
+bluebubble.py schedule add "Grace" "happy birthday!" --at "tomorrow 9am"
+bluebubble.py schedule list
+bluebubble.py schedule cancel 20261130-1400-a1b2c3
+```
+
+`--at` takes `2026-11-30 09:00`, `9am`, `9:30pm`, `tomorrow 9am`, `+30m`, `+2h` or `+1d`, in your local time zone.
+
+A scheduled text is sent by a small background job (a LaunchAgent that checks the queue every 30 seconds). It can run on one of two kinds of **target**:
+
+- **`local`**: this Mac. Set it up with `bluebubble.py schedule install-runner`. A sleeping laptop sends late (or not at all, see below), so this suits a Mac that stays awake.
+- **A remote Mac** that is always on and signed into the same Apple ID, such as a Mac mini. Run `bluebubble.py schedule setup mini` from your laptop (where `ssh mini` works, for example over Tailscale). It installs this tool on the mini, starts the job there, and makes `mini` your default target. After that, `schedule add` checks the recipient against the mini's Messages and hands the text to the mini. Your laptop can then sleep or go offline.
+
+How it behaves:
+
+- **Approval happens when you schedule.** In `hitl` mode the dialog shows the recipient, text, send time and target. Once a message is queued it sends without asking again. `read` mode on the sending Mac blocks new entries *and* holds queued ones.
+- **At most once.** A message is never retried automatically. If Messages doesn't confirm a send, it's marked `failed` or `unconfirmed`, and you check `bluebubble.py read` before re-scheduling.
+- **Late messages.** If the sending Mac was asleep or off, a message more than an hour late is marked `missed` and not sent. Change the window with `"late_grace_minutes"` in the `schedule` block of `config.json`.
+- **Fails loudly.** `schedule add` refuses (and queues nothing) if the target can't be reached, runs a different version, can't find the recipient, or its job hasn't run in 5 minutes. It never falls back to another Mac.
+- **Reboots.** The job runs only while you're logged in at that Mac's screen. Turn on auto-login and "restart after power failure" (`sudo pmset -a autorestart 1`) on the sending Mac. `schedule doctor` checks this, and checks that the job's python has Full Disk Access and permission to control Messages. Those two permissions can only be granted at that Mac's screen (Screen Sharing works).
+- Text only for now; attachments can't be scheduled.
 
 ## Write modes
 

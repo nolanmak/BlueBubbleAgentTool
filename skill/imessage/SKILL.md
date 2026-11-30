@@ -16,6 +16,10 @@ bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
 bluebubble.py mode [read|hitl|yolo]                  # show / change write mode
+bluebubble.py schedule add "<who>" "<text>" --at "tomorrow 9am|9:30pm|+30m|2026-11-30 09:00" [--on local|<target>] [--dry-run]
+bluebubble.py schedule list [--on <target>] [--all]  # scheduled texts + their state
+bluebubble.py schedule cancel <id> [--on <target>]   # only while pending
+bluebubble.py schedule doctor [--on <target>]        # is the sending Mac able to send on time?
 bluebubble.py --json <cmd> ...                       # structured output
 ```
 
@@ -31,6 +35,14 @@ bluebubble.py --json <cmd> ...                       # structured output
 - Received files: `--json read` gives each attachment's `path`, `mime` and `bytes`; open the path to look at it.
 - Sending files: `--file PATH` (repeatable), with or without text. Up to 100 MB each.
 - A failed multi-item send reports what already went out; never resend those.
+
+## Scheduling
+- Schedule only what the user asked for, at the time they asked. Approval (hitl) happens at schedule time.
+- The default target may be another always-on Mac; `schedule add` says where it will send from.
+- If `add` fails because the target is unreachable or its scheduler isn't running, tell the user. Don't switch to `--on local` on your own.
+- If `add` says it "may have been queued", run `schedule list` before trying again.
+- To change a scheduled text: cancel it and schedule a new one.
+- Use only the commands above. Never run `schedule remote ...` yourself.
 
 ## Send rules
 - Only send when the user asked for that specific message. Dry-run first if the recipient is unclear.

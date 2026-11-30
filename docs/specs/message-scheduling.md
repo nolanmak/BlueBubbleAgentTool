@@ -57,8 +57,8 @@ cannot forward again, so loops are impossible.
 - `--on local|<name>` overrides `default_target` for one command. With no `schedule` block,
   `default_target` is `local` and `late_grace_minutes` is 60.
 - `targets.*` are written by `schedule setup` (D14), not by hand. `ssh` must match
-  `^[A-Za-z0-9_.@-]+$`. `python` and `bluebubble` must match `^[A-Za-z0-9_./~-]+$`, with `~` allowed
-  only as the first character. Anything else is refused at load, which keeps every argv value in D4
+  `^[A-Za-z0-9_.@-]+$`. `python` and `bluebubble` must match `^~?[A-Za-z0-9_./@-]+$` (`~` only as the
+  first character; `@` is needed for Homebrew paths like `python@3.14`). Anything else is refused at load, which keeps every argv value in D4
   free of shell metacharacters.
 - **Every config write is read-modify-write with an atomic replace** (write `config.json.tmp`, then
   `os.replace`). The existing `set_mode` (which today writes only `{"mode": m}`) changes to this, so
