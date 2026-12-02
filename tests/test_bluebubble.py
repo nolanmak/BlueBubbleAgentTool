@@ -255,7 +255,8 @@ class Dialog(unittest.TestCase):
         self.check('run script "error number -128"', "error")
 
     def test_send_scripts_compile(self):
-        for script in (imsg.SEND_SCRIPT, imsg.SEND_FILE_SCRIPT, imsg.SEND_PARTICIPANT_SCRIPT, imsg.COMPOSE_SEND_SCRIPT):
+        for script in (imsg.SEND_SCRIPT, imsg.SEND_FILE_SCRIPT, imsg.SEND_PARTICIPANT_SCRIPT, imsg.COMPOSE_SEND_SCRIPT,
+                       imsg.DETAILS_SCRIPT, imsg.SET_NAME_SCRIPT):
             r = subprocess.run(["osacompile", "-o", "/dev/null", "-e", script], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -391,6 +392,28 @@ class NewConversationUnit(unittest.TestCase):
                 self.assertEqual(st, "unconfirmed")
             finally:
                 imsg.DB = old
+
+
+class GroupNames(Base):
+    def test_name_shows_in_dry_run(self):
+        self.set_mode("hitl")
+        r = self.run_cli("send", "Ada, Grace", "hi", "--new", "--name", "  Book   Club 2 ", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Group name: Book Club 2", r.stdout)
+
+    def test_name_refusals(self):
+        self.set_mode("hitl")
+        self.assertIn("add --new", self.run_cli("send", "Ada, Grace", "hi", "--name", "X", "--dry-run").stderr)
+        self.assertIn("two or more", self.run_cli("send", "Ada", "hi", "--new", "--name", "X", "--dry-run").stderr)
+        self.assertIn("1-100", self.run_cli("send", "Ada, Grace", "hi", "--new", "--name", "x" * 101,
+                                            "--dry-run").stderr)
+
+    def test_panel_check_needs_every_recipient(self):
+        recips = [("Grace Hopper", "+15550001111"), ("+15551234567", "+15551234567"), ("Ada", "ada@example.com")]
+        lines = ["Grace Hopper", "+1 (555) 123-4567", "ada@example.com", "Add Member"]
+        self.assertTrue(imsg.panel_shows(lines, recips))
+        self.assertFalse(imsg.panel_shows(lines[:2], recips))
+        self.assertFalse(imsg.panel_shows(["(555) 123"], [("+15551234567", "+15551234567")]))
 
 
 if __name__ == "__main__":
