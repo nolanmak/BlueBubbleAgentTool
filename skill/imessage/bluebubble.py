@@ -5,7 +5,7 @@
   bluebubble.py read   <who> [--limit 50] [--since 7d]
   bluebubble.py search <text> [--who X] [--limit 30] [--since 30d]
   bluebubble.py unread [--limit 30]
-  bluebubble.py send   <who> [text] [--file PATH ...] [--dry-run]   # gated by write mode
+  bluebubble.py send   <who> [text] [--file PATH ...] [--new] [--service sms|rcs|imessage] [--dry-run]
   bluebubble.py mode   [read|hitl|yolo]             # show / change write mode
   bluebubble.py schedule add|list|cancel|setup|doctor|install-runner|run-due ...
   --json on any command for machine output.
@@ -397,7 +397,8 @@ def resolve_one_chat(ctx, who):
                                    f"guid={ctx.db.execute('select guid from chat where ROWID=?', (i,)).fetchone()[0]}"
                                    for i in supersets[:15])
                 hint = f"\nGroups that also include other people (send by guid if you mean one):\n  {opts}"
-            sys.exit(f"No group has exactly: {', '.join(people)}.{hint}")
+            sys.exit(f"No group has exactly: {', '.join(people)}.{hint}\n"
+                     f"To start a new group with them, use `send ... --new`.")
     else:
         for cid, dn in ctx.db.execute("select ROWID, display_name from chat"):
             hs = members.get(cid, [])
@@ -407,7 +408,8 @@ def resolve_one_chat(ctx, who):
             elif len(hs) == 1 and ctx.person_matches(who, hs[0]):
                 ids.append(cid)
         if not ids:
-            sys.exit(f"No 1:1 chat or group named '{who}'. For a group, list its members: \"A, B\".")
+            sys.exit(f"No 1:1 chat or group named '{who}'. For a group, list its members: \"A, B\". "
+                     f"To text someone you have no thread with (any phone, Android included), use `send ... --new`.")
     if len(ids) > 1:
         # same people on several services (iMessage/SMS/RCS): pick the most recently used chat
         sets = {frozenset(ctx.name(h) for h in members.get(i, [])) for i in ids}
@@ -529,6 +531,273 @@ def deliver(cid, guid, items):
     return results
 
 
+# ---------- new conversations: people with no thread yet, new groups, forced service ----------
+
+SERVICES = ("auto", "imessage", "sms", "rcs")
+SEND_PARTICIPANT_SCRIPT = """on run argv
+  tell application "Messages"
+    set svc to item 3 of argv
+    if svc is "sms" then
+      set acct to 1st account whose service type = SMS
+    else if svc is "rcs" then
+      set acct to 1st account whose service type = RCS
+    else
+      set acct to 1st account whose service type = iMessage
+    end if
+    send (item 1 of argv) to participant (item 2 of argv) of acct
+  end tell
+end run"""
+# Presses Return in Messages only if the focused field holds exactly our text, so a stray
+# keystroke can never send something else (another chat's draft, the To: field).
+COMPOSE_SEND_SCRIPT = """on run argv
+  set want to item 1 of argv
+  tell application "Messages" to activate
+  tell application "System Events"
+    tell process "Messages"
+      repeat 30 times
+        if frontmost then exit repeat
+        delay 0.1
+      end repeat
+      if not frontmost then return "notfront"
+      set got to ""
+      repeat 30 times
+        try
+          set got to value of (value of attribute "AXFocusedUIElement")
+        end try
+        considering case
+          if got is want then exit repeat
+        end considering
+        delay 0.2
+      end repeat
+      considering case
+        if got is not want then return "mismatch"
+      end considering
+      key code 36
+    end tell
+  end tell
+  return "pressed"
+end run"""
+COMPOSE_DELAY = float(os.environ.get("BUBBLE_COMPOSE_DELAY", "2"))
+
+
+def sendable_handle(s):
+    """A phone number or email in the form Messages addresses, or None. Bare 10-digit numbers
+    are taken as US/Canada (+1); other countries need a leading +."""
+    s = (s or "").strip()
+    if "@" in s:
+        return s.lower() if re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", s) else None
+    if not re.fullmatch(r"\+?[\d\s().\-]+", s):
+        return None
+    d = re.sub(r"\D", "", s)
+    if s.startswith("+"):
+        return "+" + d if 7 <= len(d) <= 15 else None
+    if len(d) == 10:
+        return "+1" + d
+    if len(d) == 11 and d[0] == "1":
+        return "+" + d
+    return None
+
+
+def load_cards():
+    """[(name, [phone/email as stored])] per Contacts card."""
+    cards = []
+    for path in glob.glob(AB):
+        try:
+            c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            recs = {r[0]: (" ".join(x for x in r[1:3] if x) or r[3]) for r in c.execute(
+                "select Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION from ZABCDRECORD")}
+            vals = {}
+            for owner, val in list(c.execute("select ZOWNER, ZFULLNUMBER from ZABCDPHONENUMBER")) + \
+                    list(c.execute("select ZOWNER, ZADDRESS from ZABCDEMAILADDRESS")):
+                if recs.get(owner) and val:
+                    vals.setdefault(owner, []).append(val)
+            cards += [(recs[o], v) for o, v in vals.items()]
+        except sqlite3.Error:
+            pass
+    return cards
+
+
+def resolve_recipient(ctx, q):
+    """One person for a new conversation → (label, handle). A phone number or email is used as
+    given. A name must match exactly one Contacts card; if that card has several numbers, the one
+    with the most recent 1:1 thread wins, and with no thread the send fails listing them."""
+    h = sendable_handle(q)
+    if h:
+        return ctx.name(h), h
+    if re.fullmatch(r"\+?[\d\s().\-]+", q.strip()):
+        raise SystemExit(f"Can't use '{q}' as a phone number. Give 10 digits for US/Canada, "
+                         f"or +<country code> for anywhere else.")
+    ql = q.strip().casefold()
+    hits = [(n, v) for n, v in load_cards() if ql in n.casefold()]
+    exact = [(n, v) for n, v in hits if n.casefold() == ql]
+    hits = exact or hits
+    names = sorted({n for n, _ in hits})
+    if not hits:
+        raise SystemExit(f"No contact named '{q}'. Give their phone number or email instead.")
+    if len(names) > 1 or len(hits) > 1:
+        raise SystemExit(f"'{q}' matches {len(hits)} contacts ({', '.join(names[:10])}); use the full name or a number.")
+    name, raw = hits[0]
+    handles, seen = [], set()
+    for v in raw:
+        s = sendable_handle(v)
+        if s and norm(s) not in seen:
+            seen.add(norm(s))
+            handles.append(s)
+    if not handles:
+        raise SystemExit(f"{name}'s contact card has no number or email Messages can use "
+                         f"({', '.join(raw)}). Give their number with +<country code>.")
+    if len(handles) > 1:
+        ones = [cid for cid, hs in ctx.members().items()
+                if len(hs) == 1 and norm(hs[0]) in seen]
+        if not ones:
+            raise SystemExit(f"{name} has several numbers/emails and no thread to pick from: "
+                             f"{', '.join(handles)}. Use one of them instead of the name.")
+        recent = norm(ctx.members()[ctx.most_recent(ones)][0])
+        handles = [x for x in handles if norm(x) == recent]
+    return name, handles[0]
+
+
+def compose_url(handles, text):
+    from urllib.parse import quote
+    return "sms://open?addresses=" + ",".join(quote(h, safe="+@.") for h in handles) + "&body=" + quote(text, safe="")
+
+
+def confirm_new_in_db(norms, text, after_ns, wait_s):
+    """Wait for our outgoing text to show up in a chat whose members are exactly `norms`.
+    Returns (status, detail, chat ROWID, chat guid)."""
+    want = frozenset(norms)
+    deadline = time.time() + wait_s
+    while True:
+        db = connect()
+        try:
+            for cid, guid, t, body, err in db.execute(
+                    "select c.ROWID, c.guid, m.text, m.attributedBody, m.error from message m "
+                    "join chat_message_join cmj on cmj.message_id = m.ROWID join chat c on c.ROWID = cmj.chat_id "
+                    "where m.is_from_me=1 and m.date>=? order by m.date desc", (after_ns,)).fetchall():
+                if (t or decode_body(body) or "").strip() != text.strip():
+                    continue
+                hs = frozenset(norm(r[0]) for r in db.execute(
+                    "select h.id from chat_handle_join j join handle h on h.ROWID=j.handle_id where j.chat_id=?", (cid,)))
+                if hs == want:
+                    if err:
+                        return "error", f"chat.db error {err}", cid, guid
+                    return "confirmed", "", cid, guid
+        finally:
+            db.close()
+        if time.time() >= deadline:
+            return "unconfirmed", f"not in chat.db after {wait_s}s", None, None
+        time.sleep(1)
+
+
+def deliver_new(handles, text, service):
+    """Start (or continue) the conversation with exactly `handles` by sending `text`.
+    service auto → Messages' compose window, which picks iMessage or SMS/RCS per recipient the way
+    it does when you type a message yourself; this is the only way to start a group.
+    service sms|rcs|imessage (one person only) → AppleScript to that account; no UI involved.
+    Returns (result dict, chat ROWID or None, chat guid or None)."""
+    start_ns = int((dt.datetime.now(dt.timezone.utc) - EPOCH).total_seconds() * 1e9) - 5 * 10**9
+    norms = [norm(h) for h in handles]
+    if service != "auto":
+        rc, err = run_osa(SEND_PARTICIPANT_SCRIPT, text, handles[0], service)
+        if rc not in (0, None) and "account" in err.lower():
+            err += (f" (no {service.upper()} account in Messages: turn on Text Message Forwarding for this Mac "
+                    f"on your iPhone: Settings → Apps → Messages → Text Message Forwarding)")
+        status, detail, cid, guid = confirm_new_in_db(norms, text, start_ns, CONFIRM_WAIT if rc in (0, None) else 3)
+        how = f"AppleScript ({service})"
+    else:
+        try:
+            subprocess.run(["open", "-b", "com.apple.MobileSMS", compose_url(handles, text)],
+                           capture_output=True, text=True, timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            return {"item": "text", "status": "error", "osascript_rc": None,
+                    "detail": f"couldn't open a Messages compose window: {e}"}, None, None
+        time.sleep(COMPOSE_DELAY)
+        rc, out, err = osa_args(COMPOSE_SEND_SCRIPT, text)
+        pressed = rc == 0 and out == "pressed"
+        how = "compose window"
+        if pressed:
+            status, detail, cid, guid = confirm_new_in_db(norms, text, start_ns, CONFIRM_WAIT)
+        else:
+            why = ("Messages didn't come to the front" if out == "notfront" else
+                   "the compose field didn't hold the expected text" if out == "mismatch" else
+                   f"no permission to press Send ({err or out}). Grant your terminal Accessibility "
+                   f"(System Settings → Privacy & Security → Accessibility) and allow it to control System Events")
+            print(f"Couldn't press Send automatically: {why}.\nThe message is waiting in a Messages compose "
+                  f"window. Press Send there within {DIALOG_TIMEOUT}s, or close it to cancel.", file=sys.stderr)
+            status, detail, cid, guid = confirm_new_in_db(norms, text, start_ns, DIALOG_TIMEOUT)
+            if status != "confirmed":
+                detail = f"{why}; {detail}; the compose window may still be open in Messages"
+        if not pressed:
+            rc, err = None, ""
+    if status != "confirmed" and err:
+        detail = f"{err}; {detail}"
+    return {"item": "text", "status": status, "osascript_rc": rc, "detail": detail, "via": how}, cid, guid
+
+
+def osa_args(script, *args):
+    try:
+        r = subprocess.run(["osascript", "-e", script, "--", *args],
+                           capture_output=True, text=True, timeout=SEND_TIMEOUT)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return None, "", f"osascript timed out after {SEND_TIMEOUT}s (often a pending macOS permission prompt)"
+
+
+def send_new(ctx, a, mode, base, files, text):
+    service = a.service or "auto"
+    people = split_people(a.who)
+    if len(people) > 1 and service != "auto":
+        sys.exit("--service works for one person only; a group's service is picked by Messages.")
+    if not text.strip():
+        sys.exit("A new conversation must start with text; files can follow in the same send.")
+    recips = [resolve_recipient(ctx, p) for p in people]
+    norms = [norm(h) for _, h in recips]
+    if len(set(norms)) != len(norms):
+        sys.exit("The same person is listed twice: " + ", ".join(f"{n} <{h}>" for n, h in recips))
+    if len(recips) > 1:
+        for cid, hs in ctx.members().items():
+            if len(hs) > 1 and {norm(h) for h in hs} == set(norms):
+                g = ctx.db.execute("select guid from chat where ROWID=?", (cid,)).fetchone()[0]
+                sys.exit(f"A group with exactly these people already exists: {ctx.chat_label(cid)} (guid={g}). "
+                         f"Send to it without --new; Messages would post there anyway.")
+    kind = "new group" if len(recips) > 1 else "new conversation" if a.new else "direct"
+    label = ", ".join(n if n == h else f"{n} <{h}>" for n, h in recips)
+    svc_note = {"auto": "iMessage or SMS/RCS, as Messages decides", "imessage": "iMessage",
+                "sms": "SMS (green bubble)", "rcs": "RCS (green bubble)"}[service]
+    base.update(to=label, handles=[h for _, h in recips], service=service, text=text,
+                files=[f for f, _ in files], action="send-new")
+    lines = [f"To ({kind}): {label}", f"Via: {svc_note}", "", text]
+    lines += [f"📎 {os.path.basename(f)} ({human_size(n)})" for f, n in files]
+    summary = "\n".join(lines)
+    if a.dry_run:
+        print(f"[dry-run, mode={mode}] would send ->\n{summary}"); return
+    if mode == "hitl":
+        status, detail = human_confirm("Claude wants to send an iMessage", summary)
+        if status != "approved":
+            log_attempt(**base, status=status, detail=detail, dialog_s=human_confirm.elapsed,
+                        dialog_raw=getattr(human_confirm, "raw", None))
+            sys.exit(f"Not sent: approval dialog {status}{': ' + detail if detail else ''}.")
+    first, cid, guid = deliver_new([h for _, h in recips], text, service)
+    results = [first]
+    if first["status"] == "confirmed" and files:
+        results += deliver(cid, guid, [("file", f) for f, _ in files])
+    overall = results[-1]["status"]
+    sent = [r["item"] for r in results if r["status"] == "confirmed"]
+    skipped = [os.path.basename(f) for f, _ in files[len(results) - 1:]]
+    log_attempt(**base, guid=guid, status=overall, items=results, skipped=skipped, detail=results[-1]["detail"],
+                dialog_s=getattr(human_confirm, "elapsed", None) if mode == "hitl" else None)
+    if overall == "confirmed":
+        print(f"Sent to {label} (confirmed in chat.db): {', '.join(sent)}. Chat guid: {guid}")
+        return
+    last = results[-1]
+    msg = (f"{'Not confirmed' if overall == 'unconfirmed' else 'Failed'}: {last['item']}: {last['detail']}."
+           + (f" Already sent: {', '.join(sent)}." if sent else "")
+           + (f" Not attempted: {', '.join(skipped)}." if skipped else ""))
+    if overall == "unconfirmed":
+        msg += " It may still arrive. Check `bluebubble.py read` before retrying."
+    sys.exit(msg)
+
+
 def cmd_send(ctx, a):
     mode = get_mode()
     base = {"action": "send", "mode": mode, "who": a.who}
@@ -544,6 +813,10 @@ def cmd_send(ctx, a):
         if size > MAX_FILE_BYTES:
             sys.exit(f"{os.path.basename(f)} is {human_size(size)}; iMessage's limit is {human_size(MAX_FILE_BYTES)}.")
         files.append((f, size))
+    if a.new or a.service:
+        if a.who.startswith("any;"):
+            sys.exit("--new/--service take people (names, numbers, emails), not a chat guid.")
+        return send_new(ctx, a, mode, base, files, (a.text or "").replace("\\n", "\n"))
     if a.who.startswith("any;"):
         row = ctx.db.execute("select ROWID, guid, service_name from chat where guid=?", (a.who,)).fetchone()
         if not row:
@@ -1455,6 +1728,10 @@ def main():
     u = sp.add_parser("unread"); u.add_argument("--limit", type=int, default=30)
     w = sp.add_parser("send"); w.add_argument("who"); w.add_argument("text", nargs="?", default="")
     w.add_argument("--file", action="append", metavar="PATH", help="attach a file (repeatable)")
+    w.add_argument("--new", action="store_true",
+                   help="start a conversation: people with no thread yet, or a new group of \"A, B, C\"")
+    w.add_argument("--service", choices=SERVICES[1:],
+                   help="one person only: send over this service (sms/rcs for Android)")
     w.add_argument("--dry-run", action="store_true")
     mo = sp.add_parser("mode"); mo.add_argument("new", nargs="?", choices=MODES)
     sc = sp.add_parser("schedule", help="send a text later, from this Mac or an always-on one")
