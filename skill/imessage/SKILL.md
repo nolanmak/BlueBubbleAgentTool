@@ -15,6 +15,8 @@ bluebubble.py read "<name|number|group|A, B>" [--limit 50] [--since 7d|2026-11-0
 bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
+bluebubble.py send "<A, B, +15551234567>" "<text>" --new [--dry-run]  # new group, or first text to someone
+bluebubble.py send "<name|number>" "<text>" --service sms|rcs|imessage  # one person over that service
 bluebubble.py mode [read|hitl|yolo]                  # show / change write mode
 bluebubble.py schedule add "<who>" "<text>" --at "tomorrow 9am|9:30pm|+30m|2026-11-30 09:00" [--on local|<target>] [--dry-run]
 bluebubble.py schedule list [--on <target>] [--all]  # scheduled texts + their state
@@ -35,6 +37,18 @@ bluebubble.py --json <cmd> ...                       # structured output
 - Received files: `--json read` gives each attachment's `path`, `mime` and `bytes`; open the path to look at it.
 - Sending files: `--file PATH` (repeatable), with or without text. Up to 100 MB each.
 - A failed multi-item send reports what already went out; never resend those.
+
+## New conversations, groups, Android
+- Plain `send` only reaches existing threads, including Android SMS/RCS threads.
+- `--new` starts a conversation: a new group (`"A, B, C"`) or someone with no thread yet. Recipients
+  are contact names, phone numbers or emails. Use it only when the user asked to start a group or to text
+  someone new. Always `--dry-run` first and check the resolved numbers before sending.
+- If `--new` says the group already exists, send to that group without `--new`.
+- If a name has several numbers, the error lists them. Ask the user which one; don't guess.
+- `--service sms|rcs` forces a green bubble for one person (Android, or someone who left iPhone).
+- If the send reports that it couldn't press Send, the text is waiting in a Messages window. Tell the
+  user to press Send or grant Accessibility. Don't retry, or it may go out twice.
+- A new group can't be named, and scheduling only works for existing chats.
 
 ## Scheduling
 - Schedule only what the user asked for, at the time they asked. Approval (hitl) happens at schedule time.

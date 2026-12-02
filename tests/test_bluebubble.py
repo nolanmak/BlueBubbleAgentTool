@@ -61,8 +61,10 @@ def build_fixture(d):
     create table ZABCDRECORD(Z_PK integer primary key, ZFIRSTNAME text, ZLASTNAME text, ZORGANIZATION text);
     create table ZABCDPHONENUMBER(ZOWNER int, ZFULLNUMBER text);
     create table ZABCDEMAILADDRESS(ZOWNER int, ZADDRESS text);
-    insert into ZABCDRECORD values (1,'Grace','Hopper',null),(2,'Alan','Turing',null),(3,'Ada','Lovelace',null);
-    insert into ZABCDPHONENUMBER values (1,'(555) 000-1111'),(2,'+1 555 000 2222');
+    insert into ZABCDRECORD values (1,'Grace','Hopper',null),(2,'Alan','Turing',null),(3,'Ada','Lovelace',null),
+      (4,'Linus','Torvalds',null),(5,null,null,'Acme Pizza');
+    insert into ZABCDPHONENUMBER values (1,'(555) 000-1111'),(2,'+1 555 000 2222'),(1,'555-999-0000'),
+      (4,'555 444 0001'),(4,'555 444 0002'),(5,'555-321-0000');
     insert into ZABCDEMAILADDRESS values (3,'Ada@Example.com');
     """)
     ab.commit()
@@ -252,6 +254,11 @@ class Dialog(unittest.TestCase):
     def test_dialog_error_is_reported_not_declined(self):
         self.check('run script "error number -128"', "error")
 
+    def test_send_scripts_compile(self):
+        for script in (imsg.SEND_SCRIPT, imsg.SEND_FILE_SCRIPT, imsg.SEND_PARTICIPANT_SCRIPT, imsg.COMPOSE_SEND_SCRIPT):
+            r = subprocess.run(["osacompile", "-o", "/dev/null", "-e", script], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_real_dialog_script_compiles(self):
         r = subprocess.run(["osacompile", "-o", "/dev/null", "-e", imsg.dialog_script("Send", 5)],
                            capture_output=True, text=True)
@@ -275,6 +282,115 @@ class SendLog(Base):
         self.assertIn("timeout", r.stderr)
         last = self.log_lines()[-1]
         self.assertEqual((last["status"], last["to"], last["text"]), ("timeout", "Grace Hopper", "hello there"))
+
+
+class NewConversations(Base):
+    """send --new / --service: people with no thread yet, new groups, Android (SMS/RCS)."""
+
+    def dry(self, *args):
+        self.set_mode("hitl")
+        return self.run_cli("send", *args, "--dry-run")
+
+    def test_new_group_of_names_numbers_and_emails(self):
+        r = self.dry("Alan, Ada, +1 (555) 123-4567", "hi all", "--new")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("To (new group): Alan Turing <+15550002222>, Ada Lovelace <ada@example.com>, +15551234567",
+                      r.stdout)
+        self.assertIn("as Messages decides", r.stdout)
+
+    def test_existing_group_is_not_recreated(self):
+        r = self.dry("Alan, Ada", "hi", "--new")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already exists: Book Club", r.stderr)
+
+    def test_android_number_over_sms(self):
+        r = self.dry("555-123-4567", "hey", "--service", "sms")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("To (direct): +15551234567", r.stdout)
+        self.assertIn("Via: SMS (green bubble)", r.stdout)
+
+    def test_contact_without_thread_by_name(self):
+        r = self.dry("Acme Pizza", "one large", "--new")
+        self.assertIn("To (new conversation): Acme Pizza <+15553210000>", r.stdout, r.stderr)
+
+    def test_service_refused_for_groups(self):
+        r = self.dry("Alan, Ada", "hi", "--service", "rcs")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("one person only", r.stderr)
+
+    def test_plain_send_to_unknown_number_points_to_new(self):
+        r = self.dry("+1 555 123 4567", "hi")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--new", r.stderr)
+
+    def test_several_numbers_and_no_thread_is_refused(self):
+        r = self.dry("Linus", "hi", "--new")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("+15554440001, +15554440002", r.stderr)
+
+    def test_several_numbers_picks_the_one_with_a_thread(self):
+        r = self.dry("Grace, Ada", "hi", "--new")
+        self.assertIn("Grace Hopper <+15550001111>", r.stdout, r.stderr)
+
+    def test_same_person_twice_is_refused(self):
+        r = self.dry("Alan, 555 000 2222", "hi", "--new")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("twice", r.stderr)
+
+    def test_unknown_name_and_bad_number(self):
+        self.assertIn("No contact named", self.dry("Zed", "hi", "--new").stderr)
+        self.assertIn("country code", self.dry("12345", "hi", "--new").stderr)
+
+    def test_new_needs_text_and_people(self):
+        self.assertIn("must start with text", self.dry("Alan, Ada, Grace", "", "--new").stderr)
+        self.assertIn("not a chat guid", self.dry("any;+;chat123", "hi", "--new").stderr)
+
+    def test_read_mode_refuses_new(self):
+        self.set_mode("read")
+        r = self.run_cli("send", "+15551234567", "hi", "--new")
+        self.assertIn("disabled", r.stderr)
+
+
+class NewConversationUnit(unittest.TestCase):
+    def test_sendable_handle(self):
+        h = imsg.sendable_handle
+        self.assertEqual(h("(555) 123-4567"), "+15551234567")
+        self.assertEqual(h("1-555-123-4567"), "+15551234567")
+        self.assertEqual(h("+44 20 7946 0958"), "+442079460958")
+        self.assertEqual(h("Bob@Example.COM"), "bob@example.com")
+        for bad in ("12345", "020 7946 0958", "Grace", "a@b", ""):
+            self.assertIsNone(h(bad), bad)
+
+    def test_compose_url_encodes_body(self):
+        u = imsg.compose_url(["+15551234567", "a@b.co"], "hi & bye\nok?")
+        self.assertEqual(u, "sms://open?addresses=+15551234567,a@b.co&body=hi%20%26%20bye%0Aok%3F")
+
+    def test_confirm_matches_exact_member_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "chat.db")
+            db = sqlite3.connect(path)
+            db.executescript("""
+            create table handle(ROWID integer primary key, id text);
+            create table chat(ROWID integer primary key, guid text);
+            create table chat_handle_join(chat_id int, handle_id int);
+            create table message(ROWID integer primary key, date int, is_from_me int, text text,
+              attributedBody blob, error int default 0);
+            create table chat_message_join(chat_id int, message_id int);
+            insert into handle values (1,'+15550001111'),(2,'+15550002222'),(3,'+15550003333');
+            insert into chat values (1,'any;+;big'),(2,'any;+;new');
+            insert into chat_handle_join values (1,1),(1,2),(1,3),(2,1),(2,2);
+            insert into message values (1,100,1,'hello',null,0),(2,100,1,'hello',null,0);
+            insert into chat_message_join values (1,1),(2,2);
+            """)
+            db.commit()
+            old, imsg.DB = imsg.DB, path
+            try:
+                st, _, cid, guid = imsg.confirm_new_in_db(["5550002222", "5550001111"], "hello", 50, 0)
+                self.assertEqual((st, cid, guid), ("confirmed", 2, "any;+;new"))
+                st, *_ = imsg.confirm_new_in_db(["5550001111"], "hello", 50, 0)
+                self.assertEqual(st, "unconfirmed")
+            finally:
+                imsg.DB = old
 
 
 if __name__ == "__main__":

@@ -22,6 +22,8 @@ bluebubble.py read   "<name|number|email|group|A, B>" [--limit 50] [--since 7d|2
 bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send   "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
+bluebubble.py send   "<A, B, +15551234567>" "<text>" --new          # start a new group / first text to someone
+bluebubble.py send   "<name|number>" "<text>" --service sms|rcs|imessage   # one person, over that service
 bluebubble.py mode   [read|hitl|yolo]                   # show / change write mode
 bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
@@ -38,6 +40,22 @@ bluebubble.py send "Grace" "here's the deck" --file ~/Downloads/deck.pdf --file 
 ```
 
 Messages can't read files from most folders (the send fails with error 25), so each file is first copied into `~/Library/Messages/Attachments/bluebubble/`; the copy is kept because the sent message points at it. The approval dialog lists every file. The text goes first, then each file, and each one counts as sent only once its transfer completes in `chat.db`. If an item fails, the rest are not attempted and the log records which ones went out. Limit: 100 MB per file.
+
+## New conversations, group chats and Android
+
+`send` normally goes only to a thread that already exists. Add `--new` to start one:
+
+```bash
+bluebubble.py send "Grace, Alan, +1 555 123 4567" "dinner Friday?" --new   # new group chat
+bluebubble.py send "+1 555 123 4567" "hi, it's Nolan" --new                  # someone you've never texted
+bluebubble.py send "Grace" "hi" --service sms                                 # force a green bubble (Android)
+```
+
+- **Recipients** are names from Contacts, phone numbers or emails, separated by `,` `+` or `&`. A bare 10-digit number is US/Canada; anywhere else needs `+<country code>`. A name must match exactly one contact. If that contact has several numbers, the one with the most recent 1:1 thread is used; with no thread, the send fails and lists the numbers so you can pick one.
+- **Groups** are started through a Messages compose window, because Messages' AppleScript can't create chats. `bluebubble` opens the window with the recipients and text filled in, checks that the focused field holds exactly that text, and presses Return. Messages then picks the service the same way it does when you type: iMessage if everyone has it, otherwise an SMS/MMS or RCS group (your iPhone relays those). Pressing Return needs a one-time grant: **Accessibility** for your terminal app, and permission for it to control **System Events**. Without them, the window stays open and the send waits up to 2 minutes for you to press Send yourself. Group names can't be set this way.
+- If a group with exactly those people already exists, `--new` refuses and points you to it (Messages would post there anyway).
+- **Android.** Existing SMS/RCS threads already work with plain `send`. For a new Android number, `--new` lets Messages choose (it falls back to green when the number has no iMessage). To force a service for one person (say, a contact who left iPhone but still has an old iMessage thread), use `--service sms` or `--service rcs`. That path uses AppleScript only, with no window or Accessibility grant. SMS and RCS need **Text Message Forwarding** for this Mac on your iPhone (Settings → Apps → Messages → Text Message Forwarding).
+- The send counts as confirmed once the message appears in `chat.db` in a chat with exactly those people. On success, the new chat's guid is printed, so you can send to it later by guid. Files (`--file`) go after the text, into the new chat.
 
 ## Scheduling
 
