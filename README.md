@@ -22,10 +22,10 @@ bluebubble.py read   "<name|number|email|group|A, B>" [--limit 50] [--since 7d|2
 bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send   "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
-bluebubble.py send   "<A, B, +15551234567>" "<text>" --new          # start a new group / first text to someone
+bluebubble.py send   "<A, B, +15551234567>" "<text>" --new [--name "<group name>"]   # start a group / first text
 bluebubble.py send   "<name|number>" "<text>" --service sms|rcs|imessage   # one person, over that service
 bluebubble.py mode   [read|hitl|yolo]                   # show / change write mode
-bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--on <target>] [--dry-run]
+bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--new [--name N] | --service S] [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
 bluebubble.py schedule setup <target> [--ssh DEST]      # use an always-on Mac as the sender
 bluebubble.py --json <command> ...                      # structured output for agents
@@ -46,13 +46,14 @@ Messages can't read files from most folders (the send fails with error 25), so e
 `send` normally goes only to a thread that already exists. Add `--new` to start one:
 
 ```bash
-bluebubble.py send "Grace, Alan, +1 555 123 4567" "dinner Friday?" --new   # new group chat
+bluebubble.py send "Grace, Alan, +1 555 123 4567" "dinner Friday?" --new --name "Dinner Club"   # new named group
 bluebubble.py send "+1 555 123 4567" "hi, it's Nolan" --new                  # someone you've never texted
 bluebubble.py send "Grace" "hi" --service sms                                 # force a green bubble (Android)
 ```
 
 - **Recipients** are names from Contacts, phone numbers or emails, separated by `,` `+` or `&`. A bare 10-digit number is US/Canada; anywhere else needs `+<country code>`. A name must match exactly one contact. If that contact has several numbers, the one with the most recent 1:1 thread is used; with no thread, the send fails and lists the numbers so you can pick one.
-- **Groups** are started through a Messages compose window, because Messages' AppleScript can't create chats. `bluebubble` opens the window with the recipients and text filled in, checks that the focused field holds exactly that text, and presses Return. Messages then picks the service the same way it does when you type: iMessage if everyone has it, otherwise an SMS/MMS or RCS group (your iPhone relays those). Pressing Return needs a one-time grant: **Accessibility** for your terminal app, and permission for it to control **System Events**. Without them, the window stays open and the send waits up to 2 minutes for you to press Send yourself. Group names can't be set this way.
+- **Groups** are started through a Messages compose window, because Messages' AppleScript can't create chats. `bluebubble` opens the window with the recipients and text filled in, checks that the focused field holds exactly that text, and presses Return. Messages then picks the service the same way it does when you type: iMessage if everyone has it, otherwise an SMS/MMS or RCS group (your iPhone relays those). Pressing Return needs a one-time grant: **Accessibility** for your terminal app, and permission for it to control **System Events**. Without them, the window stays open and the send waits up to 2 minutes for you to press Send yourself.
+- **Group names** (`--name`, with `--new`). Messages' AppleScript can't set a name, so after the first message is confirmed, `bluebubble` opens the group's **Details** panel and reads what it shows. It types the name only if that panel lists every recipient; it never looks at the sidebar, which would list everyone. The name counts as set only once `chat.db` shows it on the new chat. If any step fails, the message has still gone out: the command exits with code 2 and says to name the group in Messages yourself. Naming in an SMS/MMS group depends on what the carrier supports.
 - If a group with exactly those people already exists, `--new` refuses and points you to it (Messages would post there anyway).
 - **Android.** Existing SMS/RCS threads already work with plain `send`. For a new Android number, `--new` lets Messages choose (it falls back to green when the number has no iMessage). To force a service for one person (say, a contact who left iPhone but still has an old iMessage thread), use `--service sms` or `--service rcs`. That path uses AppleScript only, with no window or Accessibility grant. SMS and RCS need **Text Message Forwarding** for this Mac on your iPhone (Settings → Apps → Messages → Text Message Forwarding).
 - The send counts as confirmed once the message appears in `chat.db` in a chat with exactly those people. On success, the new chat's guid is printed, so you can send to it later by guid. Files (`--file`) go after the text, into the new chat.
@@ -79,6 +80,7 @@ How it behaves:
 - **Late messages.** If the sending Mac was asleep or off, a message more than an hour late is marked `missed` and not sent. Change the window with `"late_grace_minutes"` in the `schedule` block of `config.json`.
 - **Fails loudly.** `schedule add` refuses (and queues nothing) if the target can't be reached, runs a different version, can't find the recipient, or its job hasn't run in 5 minutes. It never falls back to another Mac.
 - **Reboots.** The job runs only while you're logged in at that Mac's screen. Turn on auto-login and "restart after power failure" (`sudo pmset -a autorestart 1`) on the sending Mac. `schedule doctor` checks this, and checks that the job's python has Full Disk Access and permission to control Messages. Those two permissions can only be granted at that Mac's screen (Screen Sharing works).
+- `--new`, `--name` and `--service` work for scheduled texts too: the group is created (and named) when the text sends. With a remote target, the remote Mac resolves the recipients, and its runner's python needs the Accessibility grant to press Send. A remote Mac on an older version refuses these entries, so run `schedule setup <target>` again after updating. Existing guid-addressed entries keep working either way.
 - Text only for now; attachments can't be scheduled.
 
 ## Write modes

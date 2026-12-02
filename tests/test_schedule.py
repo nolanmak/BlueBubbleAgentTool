@@ -303,7 +303,7 @@ class InstallRunner(QueueBase):
         self.assertEqual(imsg.load_cfg()["mode"], "hitl")
 
 
-class CLI(unittest.TestCase):
+class CLIBase(unittest.TestCase):
     """End to end through the real CLI: laptop config + a 'mini' whose ssh is faked locally."""
 
     def setUp(self):
@@ -348,6 +348,9 @@ class CLI(unittest.TestCase):
                     out.append(json.load(f))
         return out
 
+
+
+class CLI(CLIBase):
     def test_remote_add_queues_on_mini_verbatim(self):
         text = 'it\'s "on" $HOME `whoami` ; rm -rf ~ \\n literal\nreal newline 🚀'
         r = subprocess.run([sys.executable, SCRIPT, "schedule", "add", "Grace", "placeholder", "--at", "+1h", "--json"],
@@ -455,6 +458,96 @@ class CLI(unittest.TestCase):
 
     def test_remote_ops_hidden_from_help(self):
         self.assertNotIn("remote", self.cli("schedule", "--help").stdout)
+
+
+class NewConversationSchedule(QueueBase):
+    """Scheduled texts that start a new conversation or group (protocol 2 entries)."""
+
+    def new_entry(self, delta=dt.timedelta(minutes=-1), **kw):
+        e = self.entry(delta)
+        e.update(guid=None, service="auto", to="Alan Turing, +15551234567",
+                 recips=[["Alan Turing", "+15550002222"], ["+15551234567", "+15551234567"]], group_name="Trip")
+        e.update(kw)
+        return e
+
+    def test_runner_starts_the_conversation_and_names_it(self):
+        eid, _ = imsg.q_enqueue(self.new_entry())
+        calls = []
+
+        def fake_new(recips, text, svc, name):
+            calls.append((recips, text, svc, name))
+            return ({"item": "text", "status": "confirmed", "osascript_rc": 0, "detail": "",
+                     "name_status": "named", "name_detail": ""}, 42, "any;+;fresh")
+        s = imsg.run_due(deliver_fn=lambda *a: self.fail("guid path used"), deliver_new_fn=fake_new)
+        self.assertEqual(s["sent"], [eid])
+        self.assertEqual(calls, [([("Alan Turing", "+15550002222"), ("+15551234567", "+15551234567")],
+                                  "hi", "auto", "Trip")])
+        e = imsg.read_entry(eid)
+        self.assertEqual((e["state"], e["result"]["guid"], e["result"]["name_status"]), ("sent", "any;+;fresh", "named"))
+        self.assertEqual(self.logs()[-1]["name_status"], "named")
+
+    def test_compose_left_open_is_unconfirmed_not_failed(self):
+        eid, _ = imsg.q_enqueue(self.new_entry())
+        imsg.run_due(deliver_new_fn=lambda *a: ({"item": "text", "status": "unconfirmed", "osascript_rc": None,
+                                                  "detail": "no permission"}, None, None))
+        self.assertEqual(self.state(eid), "unconfirmed")
+
+    def test_bad_new_entries_refused(self):
+        bad = [dict(recips=[["x", "555-1234"]]), dict(recips=[]), dict(recips="+15551234567"),
+               dict(guid="any;-;+15550001111"), dict(service="sms"),
+               dict(recips=[["Alan", "+15550002222"]], service="auto", group_name="Solo"),
+               dict(group_name=" "), dict(group_name="x" * 101)]
+        for kw in bad:
+            with self.subTest(kw):
+                with self.assertRaises(imsg.ScheduleError):
+                    imsg.q_enqueue(self.new_entry(dt.timedelta(hours=1), **kw))
+        with self.assertRaises(imsg.ScheduleError):  # only new groups can be named
+            imsg.q_enqueue({**self.entry(dt.timedelta(hours=1)), "group_name": "X"})
+
+
+class NewConversationCLI(CLIBase):
+    def test_remote_new_group_is_resolved_on_mini_and_queued(self):
+        r = self.cli("schedule", "add", "Alan, +1 555 123 4567", "trip?", "--at", "+1h", "--new",
+                     "--name", "Road Trip", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [e] = self.queued(self.mini)
+        self.assertEqual(e["recips"], [["Alan Turing", "+15550002222"], ["+15551234567", "+15551234567"]])
+        self.assertEqual((e["guid"], e["service"], e["group_name"]), (None, "auto", "Road Trip"))
+        with open(self.ssh_log) as f:
+            for argv in map(json.loads, f):
+                self.assertEqual(len(argv), 5)
+
+    def test_local_android_number_over_sms(self):
+        r = self.cli("schedule", "add", "555 123 4567", "hey", "--at", "+1h", "--service", "sms", "--on", "local")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [e] = self.queued(self.laptop)
+        self.assertEqual((e["service"], e["recips"]), ("sms", [["+15551234567", "+15551234567"]]))
+
+    def test_dry_run_shows_name_and_service(self):
+        r = self.cli("schedule", "add", "Alan, Grace", "x", "--at", "+1h", "--new", "--name", "Pals", "--dry-run")
+        self.assertNotEqual(r.returncode, 0)  # Grace + Alan already have a group
+        self.assertIn("already exists", r.stderr)
+        r = self.cli("schedule", "add", "Ada, Grace", "x", "--at", "+1h", "--new", "--name", "Pals", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Group name: Pals", r.stdout)
+        self.assertIn("To (new group): Ada Lovelace <ada@example.com>, Grace Hopper <+15550001111>", r.stdout)
+        self.assertEqual(self.queued(self.mini), [])
+
+    def test_name_needs_new(self):
+        r = self.cli("schedule", "add", "Ada, Grace", "x", "--at", "+1h", "--name", "Pals")
+        self.assertIn("add --new", r.stderr)
+
+    def test_protocol_1_requests_still_work_and_cannot_carry_new_entries(self):
+        e = {"id": imsg.new_entry_id(imsg.utcnow() + dt.timedelta(hours=1)), "text": "hi",
+             "send_at": iso(imsg.utcnow() + dt.timedelta(hours=1)), "guid": None, "service": "auto",
+             "recips": [["Ada", "ada@example.com"]]}
+        env = dict(SSH_CONNECTION="x", BUBBLE_CONFIG_DIR=self.mini)
+        r = self.cli("schedule", "remote", "enqueue", stdin=json.dumps({"protocol": 1, "entry": e}), **env)
+        self.assertEqual((json.loads(r.stdout)["ok"], json.loads(r.stdout)["protocol"]), (False, 1))
+        r = self.cli("schedule", "remote", "list", stdin='{"protocol": 1}', **env)
+        self.assertEqual((json.loads(r.stdout)["ok"], json.loads(r.stdout)["protocol"]), (True, 1))
+        r = self.cli("schedule", "remote", "enqueue", stdin=json.dumps({"protocol": 2, "entry": e}), **env)
+        self.assertTrue(json.loads(r.stdout)["ok"], r.stdout)
 
 
 if __name__ == "__main__":

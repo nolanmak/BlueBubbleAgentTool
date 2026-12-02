@@ -5,7 +5,7 @@
   bluebubble.py read   <who> [--limit 50] [--since 7d]
   bluebubble.py search <text> [--who X] [--limit 30] [--since 30d]
   bluebubble.py unread [--limit 30]
-  bluebubble.py send   <who> [text] [--file PATH ...] [--new] [--service sms|rcs|imessage] [--dry-run]
+  bluebubble.py send   <who> [text] [--file PATH ...] [--new [--name N]] [--service sms|rcs|imessage] [--dry-run]
   bluebubble.py mode   [read|hitl|yolo]             # show / change write mode
   bluebubble.py schedule add|list|cancel|setup|doctor|install-runner|run-due ...
   --json on any command for machine output.
@@ -398,7 +398,7 @@ def resolve_one_chat(ctx, who):
                                    for i in supersets[:15])
                 hint = f"\nGroups that also include other people (send by guid if you mean one):\n  {opts}"
             sys.exit(f"No group has exactly: {', '.join(people)}.{hint}\n"
-                     f"To start a new group with them, use `send ... --new`.")
+                     f"To start a new group with them, add --new.")
     else:
         for cid, dn in ctx.db.execute("select ROWID, display_name from chat"):
             hs = members.get(cid, [])
@@ -409,7 +409,7 @@ def resolve_one_chat(ctx, who):
                 ids.append(cid)
         if not ids:
             sys.exit(f"No 1:1 chat or group named '{who}'. For a group, list its members: \"A, B\". "
-                     f"To text someone you have no thread with (any phone, Android included), use `send ... --new`.")
+                     f"To text someone you have no thread with (any phone, Android included), add --new.")
     if len(ids) > 1:
         # same people on several services (iMessage/SMS/RCS): pick the most recently used chat
         sets = {frozenset(ctx.name(h) for h in members.get(i, [])) for i in ids}
@@ -689,12 +689,14 @@ def confirm_new_in_db(norms, text, after_ns, wait_s):
         time.sleep(1)
 
 
-def deliver_new(handles, text, service):
+def deliver_new(recips, text, service, name=None):
     """Start (or continue) the conversation with exactly `handles` by sending `text`.
     service auto → Messages' compose window, which picks iMessage or SMS/RCS per recipient the way
     it does when you type a message yourself; this is the only way to start a group.
     service sms|rcs|imessage (one person only) → AppleScript to that account; no UI involved.
+    With `name`, the new group is then named (name_group); the outcome is in result["name_status"].
     Returns (result dict, chat ROWID or None, chat guid or None)."""
+    handles = [h for _, h in recips]
     start_ns = int((dt.datetime.now(dt.timezone.utc) - EPOCH).total_seconds() * 1e9) - 5 * 10**9
     norms = [norm(h) for h in handles]
     if service != "auto":
@@ -731,7 +733,183 @@ def deliver_new(handles, text, service):
             rc, err = None, ""
     if status != "confirmed" and err:
         detail = f"{err}; {detail}"
-    return {"item": "text", "status": status, "osascript_rc": rc, "detail": detail, "via": how}, cid, guid
+    res = {"item": "text", "status": status, "osascript_rc": rc, "detail": detail, "via": how}
+    if name and status == "confirmed":
+        res["name_status"], res["name_detail"] = name_group(cid, recips, name)
+    return res, cid, guid
+
+
+# Group names: Messages' AppleScript `name` is read-only, so the name is set through the Details panel
+# with Accessibility. Two steps, with a check between them: open Details and read what it shows, confirm
+# in Python that it is this group (every recipient appears), and only then type the name.
+# Both scripts look only inside the Details popover, never the whole window: the sidebar lists every
+# conversation, so a check against the whole window would always "find" the recipients.
+FIND_POPOVER = """on findPopover(w)
+  tell application "System Events"
+    repeat with el in (UI elements of w)
+      try
+        if role of el is "AXPopover" then return el
+      end try
+    end repeat
+    repeat with el in (entire contents of w)
+      try
+        if role of el is "AXPopover" then return el
+      end try
+    end repeat
+  end tell
+  return missing value
+end findPopover
+"""
+DETAILS_SCRIPT = FIND_POPOVER + """on run argv
+  tell application "Messages" to activate
+  tell application "System Events"
+    tell process "Messages"
+      repeat 30 times
+        if frontmost then exit repeat
+        delay 0.1
+      end repeat
+      if not frontmost then return "notfront"
+      set opened to false
+      repeat with mb in menu bar items of menu bar 1
+        try
+          repeat with mi in menu items of menu 1 of mb
+            set n to name of mi
+            if n is not missing value and (n contains "Details" or n contains "Get Info") then
+              if enabled of mi then
+                click mi
+                set opened to true
+              end if
+              exit repeat
+            end if
+          end repeat
+        end try
+        if opened then exit repeat
+      end repeat
+      if not opened then
+        repeat with b in (buttons of toolbar 1 of front window)
+          set d to ""
+          try
+            set d to (description of b) as text
+          end try
+          if d contains "Details" or d contains "Info" then
+            click b
+            set opened to true
+            exit repeat
+          end if
+        end repeat
+      end if
+      if not opened then return "nodetails"
+      set pop to missing value
+      repeat 10 times
+        delay 0.3
+        set pop to my findPopover(front window)
+        if pop is not missing value then exit repeat
+      end repeat
+      if pop is missing value then return "nopanel"
+      set out to {}
+      repeat with el in (entire contents of pop)
+        repeat with k in {"AXValue", "AXTitle", "AXDescription"}
+          try
+            set v to value of attribute (k as text) of el
+            if v is not missing value and (v as text) is not "" then set end of out to (v as text)
+          end try
+        end repeat
+      end repeat
+      set AppleScript's text item delimiters to linefeed
+      return "ok" & linefeed & (out as text)
+    end tell
+  end tell
+end run"""
+SET_NAME_SCRIPT = FIND_POPOVER + """on run argv
+  set newName to item 1 of argv
+  tell application "System Events"
+    tell process "Messages"
+      if not frontmost then return "notfront"
+      set pop to my findPopover(front window)
+      if pop is missing value then return "nopanel"
+      set fld to missing value
+      repeat with el in (entire contents of pop)
+        try
+          if role of el is "AXTextField" then
+            set hint to ""
+            try
+              set hint to (value of attribute "AXPlaceholderValue" of el) as text
+            end try
+            try
+              set hint to hint & " " & ((description of el) as text)
+            end try
+            if hint contains "name" then
+              set fld to el
+              exit repeat
+            end if
+          end if
+        end try
+      end repeat
+      if fld is missing value then
+        key code 53
+        return "nofield"
+      end if
+      set focused of fld to true
+      set value of fld to newName
+      delay 0.3
+      key code 36
+      delay 0.5
+      key code 53
+    end tell
+  end tell
+  return "set"
+end run"""
+
+
+def panel_shows(lines, recips):
+    """Does the Details panel text mention every recipient (contact name, email, or phone digits)?"""
+    low = [l.casefold() for l in lines]
+    digits = [re.sub(r"\D", "", l) for l in lines]
+    for label, h in recips:
+        ok = any(label.casefold() in l for l in low) or ("@" in h and any(h in l for l in low)) or \
+            ("@" not in h and any(norm(h) in d for d in digits if len(d) >= 10))
+        if not ok:
+            return False
+    return True
+
+
+def display_names():
+    db = connect()
+    try:
+        return dict(db.execute("select ROWID, display_name from chat"))
+    finally:
+        db.close()
+
+
+def name_group(cid, recips, name, wait_s=None):
+    """Name the just-created group `cid`. Returns (status, detail): named | skipped | unconfirmed | error.
+    Never types a name unless the open Details panel shows every recipient."""
+    wait_s = CONFIRM_WAIT if wait_s is None else wait_s
+    before = display_names()
+    rc, out, err = osa_args(DETAILS_SCRIPT)
+    if rc != 0 or not out.startswith("ok"):
+        why = {"notfront": "Messages didn't come to the front", "nopanel": "the Details panel didn't open",
+               "nodetails": "couldn't find Messages' Details command"}.get(out, err or out)
+        return "skipped", f"{why}. Name it in Messages: open the group, click Details, type the name"
+    if not panel_shows(out.splitlines()[1:], recips):
+        osa_args('tell application "System Events" to key code 53')
+        return "skipped", ("the open Details panel isn't clearly this group, so no name was typed. "
+                           "Name it in Messages: open the group, click Details, type the name")
+    rc, out, err = osa_args(SET_NAME_SCRIPT, name)
+    if rc != 0 or out != "set":
+        return "skipped", f"no group-name field in Details ({err or out}). Name it in Messages yourself"
+    deadline = time.time() + wait_s
+    while True:
+        after = display_names()
+        if after.get(cid) == name:
+            return "named", ""
+        wrong = [k for k, v in after.items() if v == name and before.get(k) != name and k != cid]
+        if wrong:
+            return "error", (f"the name went to another chat (ROWID {wrong[0]}), not the new group. "
+                             f"Check that chat in Messages and change its name back")
+        if time.time() >= deadline:
+            return "unconfirmed", f"name typed but not in chat.db after {wait_s}s; check the group in Messages"
+        time.sleep(1)
 
 
 def osa_args(script, *args):
@@ -743,11 +921,23 @@ def osa_args(script, *args):
         return None, "", f"osascript timed out after {SEND_TIMEOUT}s (often a pending macOS permission prompt)"
 
 
-def send_new(ctx, a, mode, base, files, text):
-    service = a.service or "auto"
-    people = split_people(a.who)
+SVC_NOTE = {"auto": "iMessage or SMS/RCS, as Messages decides", "imessage": "iMessage",
+            "sms": "SMS (green bubble)", "rcs": "RCS (green bubble)"}
+
+
+def plan_new(ctx, who, service, new, text, name=None):
+    """Resolve and check the recipients of a new conversation. Exits (SystemExit) on any problem.
+    Returns {recips: [(label, handle)], handles, kind, label, service, name}."""
+    service = service or "auto"
+    people = split_people(who)
     if len(people) > 1 and service != "auto":
         sys.exit("--service works for one person only; a group's service is picked by Messages.")
+    if name is not None:
+        name = " ".join(name.split())
+        if len(people) < 2:
+            sys.exit("--name is for new groups (two or more people).")
+        if not name or len(name) > 100:
+            sys.exit("--name must be 1-100 characters.")
     if not text.strip():
         sys.exit("A new conversation must start with text; files can follow in the same send.")
     recips = [resolve_recipient(ctx, p) for p in people]
@@ -760,13 +950,25 @@ def send_new(ctx, a, mode, base, files, text):
                 g = ctx.db.execute("select guid from chat where ROWID=?", (cid,)).fetchone()[0]
                 sys.exit(f"A group with exactly these people already exists: {ctx.chat_label(cid)} (guid={g}). "
                          f"Send to it without --new; Messages would post there anyway.")
-    kind = "new group" if len(recips) > 1 else "new conversation" if a.new else "direct"
+    kind = "new group" if len(recips) > 1 else "new conversation" if new else "direct"
     label = ", ".join(n if n == h else f"{n} <{h}>" for n, h in recips)
-    svc_note = {"auto": "iMessage or SMS/RCS, as Messages decides", "imessage": "iMessage",
-                "sms": "SMS (green bubble)", "rcs": "RCS (green bubble)"}[service]
-    base.update(to=label, handles=[h for _, h in recips], service=service, text=text,
+    return {"recips": recips, "handles": [h for _, h in recips], "kind": kind, "label": label,
+            "service": service, "name": name}
+
+
+def new_summary_lines(pl):
+    lines = [f"To ({pl['kind']}): {pl['label']}"]
+    if pl.get("name"):
+        lines.append(f"Group name: {pl['name']}")
+    return lines + [f"Via: {SVC_NOTE[pl['service']]}"]
+
+
+def send_new(ctx, a, mode, base, files, text):
+    pl = plan_new(ctx, a.who, a.service, a.new, text, a.name)
+    recips, service, label = pl["recips"], pl["service"], pl["label"]
+    base.update(to=label, handles=pl["handles"], service=service, group_name=pl["name"], text=text,
                 files=[f for f, _ in files], action="send-new")
-    lines = [f"To ({kind}): {label}", f"Via: {svc_note}", "", text]
+    lines = new_summary_lines(pl) + ["", text]
     lines += [f"📎 {os.path.basename(f)} ({human_size(n)})" for f, n in files]
     summary = "\n".join(lines)
     if a.dry_run:
@@ -777,7 +979,7 @@ def send_new(ctx, a, mode, base, files, text):
             log_attempt(**base, status=status, detail=detail, dialog_s=human_confirm.elapsed,
                         dialog_raw=getattr(human_confirm, "raw", None))
             sys.exit(f"Not sent: approval dialog {status}{': ' + detail if detail else ''}.")
-    first, cid, guid = deliver_new([h for _, h in recips], text, service)
+    first, cid, guid = deliver_new(recips, text, service, pl["name"])
     results = [first]
     if first["status"] == "confirmed" and files:
         results += deliver(cid, guid, [("file", f) for f, _ in files])
@@ -786,8 +988,15 @@ def send_new(ctx, a, mode, base, files, text):
     skipped = [os.path.basename(f) for f, _ in files[len(results) - 1:]]
     log_attempt(**base, guid=guid, status=overall, items=results, skipped=skipped, detail=results[-1]["detail"],
                 dialog_s=getattr(human_confirm, "elapsed", None) if mode == "hitl" else None)
+    naming = ""
+    if first.get("name_status") == "named":
+        naming = f" Named the group \"{pl['name']}\"."
+    elif first.get("name_status"):
+        naming = f"\nSent, but the group wasn't named: {first['name_detail']}"
     if overall == "confirmed":
-        print(f"Sent to {label} (confirmed in chat.db): {', '.join(sent)}. Chat guid: {guid}")
+        print(f"Sent to {label} (confirmed in chat.db): {', '.join(sent)}. Chat guid: {guid}.{naming}")
+        if first.get("name_status") not in (None, "named"):
+            sys.exit(2)
         return
     last = results[-1]
     msg = (f"{'Not confirmed' if overall == 'unconfirmed' else 'Failed'}: {last['item']}: {last['detail']}."
@@ -813,6 +1022,8 @@ def cmd_send(ctx, a):
         if size > MAX_FILE_BYTES:
             sys.exit(f"{os.path.basename(f)} is {human_size(size)}; iMessage's limit is {human_size(MAX_FILE_BYTES)}.")
         files.append((f, size))
+    if a.name and not a.new:
+        sys.exit("--name is for new groups; add --new.")
     if a.new or a.service:
         if a.who.startswith("any;"):
             sys.exit("--new/--service take people (names, numbers, emails), not a chat guid.")
@@ -865,7 +1076,11 @@ def cmd_send(ctx, a):
 
 # ---------- scheduling (docs/specs/message-scheduling.md) ----------
 
-PROTOCOL = 1
+PROTOCOL = 2
+# 1: entries addressed by chat guid. 2: adds entries that start a new conversation (handles instead of a
+# guid). A Mac answers in the protocol it was asked in, so older Macs keep working for guid entries and
+# refuse new-conversation ones instead of misreading them.
+SUPPORTED_PROTOCOLS = (1, 2)
 RUNNER_LABEL = "com.bluebubble.scheduler"
 REPO_URL = "https://github.com/nolanmak/BlueBubbleAgentTool"
 REMOTE_HOME = "~/BlueBubbleAgentTool"
@@ -1121,7 +1336,7 @@ def finished_at(e):
 
 
 ENTRY_FIELDS = ("id", "send_at", "created_at", "created_tz", "who", "to", "guid", "service", "text",
-                "approved_by", "origin")
+                "approved_by", "origin", "recips", "group_name")
 
 
 def q_enqueue(entry):
@@ -1136,8 +1351,21 @@ def q_enqueue(entry):
         raise ScheduleError("Attachments can't be scheduled yet.")
     if not (isinstance(e["text"], str) and e["text"].strip()):
         raise ScheduleError("Refusing to schedule an empty message.")
-    if not (isinstance(e["guid"], str) and e["guid"]):
+    if e["recips"] is not None:
+        r = e["recips"]
+        if e["guid"] is not None or not isinstance(r, list) or not 1 <= len(r) <= 32 or not all(
+                isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) for y in x)
+                and sendable_handle(x[1]) == x[1] for x in r):
+            raise ScheduleError("bad new-conversation recipients")
+        if e["service"] not in SERVICES or (len(r) > 1 and e["service"] != "auto"):
+            raise ScheduleError(f"bad service {e['service']!r}")
+        gn = e["group_name"]
+        if gn is not None and (not isinstance(gn, str) or not gn.strip() or len(gn) > 100 or len(r) < 2):
+            raise ScheduleError("bad group name")
+    elif not (isinstance(e["guid"], str) and e["guid"]):
         raise ScheduleError("entry has no chat guid")
+    elif e["group_name"] is not None:
+        raise ScheduleError("only new groups can be named")
     try:
         send_at = parse_z(e["send_at"])
     except (TypeError, ValueError, AttributeError):
@@ -1234,8 +1462,9 @@ def run_probe():
     write_json_atomic(os.path.join(sched_dir(), ".probe-result.json"), out)
 
 
-def run_due(deliver_fn=None, now_fn=utcnow):
+def run_due(deliver_fn=None, now_fn=utcnow, deliver_new_fn=None):
     deliver_fn = deliver_fn or (lambda cid, guid, text: deliver(cid, guid, [("text", text)]))
+    deliver_new_fn = deliver_new_fn or (lambda recips, text, svc, name: deliver_new(recips, text, svc, name))
     try:
         run_lock = FileLock(".run.lock", blocking=False).__enter__()
     except BlockingIOError:
@@ -1282,16 +1511,24 @@ def run_due(deliver_fn=None, now_fn=utcnow):
                     summary["held"].append(cur["id"])
                     continue
                 write_entry(set_state(cur, "sending"))
-            cid = chat_rowid(cur["guid"])
-            if cid is None:
-                state, res = "failed", {"status": "error", "osascript_rc": None, "detail": "chat not found on this Mac"}
+            if cur.get("recips"):
+                res, _, guid = deliver_new_fn([tuple(x) for x in cur["recips"]], cur["text"], cur.get("service") or "auto",
+                                              cur.get("group_name"))
+                state, res = map_result([res])
+                if guid:
+                    res["guid"] = guid
             else:
-                state, res = map_result(deliver_fn(cid, cur["guid"], cur["text"]))
+                cid = chat_rowid(cur["guid"])
+                if cid is None:
+                    state, res = "failed", {"status": "error", "osascript_rc": None, "detail": "chat not found on this Mac"}
+                else:
+                    state, res = map_result(deliver_fn(cid, cur["guid"], cur["text"]))
             with FileLock(".queue.lock"):
                 cur = read_entry(e["id"]) or cur
                 write_entry(set_state(cur, state, result=res))
-            log_attempt(action="scheduled-send", id=cur["id"], to=cur.get("to"), guid=cur["guid"],
-                        text=cur["text"], status=state, detail=res.get("detail"), osascript_rc=res.get("osascript_rc"))
+            log_attempt(action="scheduled-send", id=cur["id"], to=cur.get("to"), guid=cur.get("guid") or res.get("guid"),
+                        text=cur["text"], status=state, detail=res.get("detail"), osascript_rc=res.get("osascript_rc"),
+                        name_status=res.get("name_status"), name_detail=res.get("name_detail"))
             summary[state].append(cur["id"])
         cutoff = now_fn() - dt.timedelta(days=RETENTION_DAYS)
         for e in entries:
@@ -1409,8 +1646,11 @@ def doctor_checks(probe=True):
 
 # --- remote ops (run over SSH on the sending Mac; spec D1, D4) ---
 
+_reply_protocol = PROTOCOL
+
+
 def remote_reply(**kw):
-    print(json.dumps({"protocol": PROTOCOL, **kw}, ensure_ascii=False))
+    print(json.dumps({"protocol": _reply_protocol, **kw}, ensure_ascii=False))
 
 
 def cmd_schedule_remote(ctx, a):
@@ -1422,13 +1662,25 @@ def cmd_schedule_remote(ctx, a):
             raise ValueError("request must be an object")
     except ValueError as e:
         return remote_reply(ok=False, error=f"bad request: {e}")
-    if req.get("protocol") != PROTOCOL:
-        return remote_reply(ok=False, error=f"protocol mismatch (this Mac speaks {PROTOCOL})")
+    global _reply_protocol
+    if req.get("protocol") not in SUPPORTED_PROTOCOLS:
+        return remote_reply(ok=False, error=f"protocol mismatch (this Mac speaks {SUPPORTED_PROTOCOLS})")
+    _reply_protocol = req["protocol"]
     try:
         if a.op == "preview":
             who = req.get("who")
             if not isinstance(who, str) or not who.strip():
                 raise ScheduleError("no recipient")
+            if req.get("new"):
+                if _reply_protocol < 2:
+                    raise ScheduleError("new conversations need protocol 2")
+                try:
+                    pl = plan_new(ctx, who, req.get("service"), True, str(req.get("text") or ""), req.get("name"))
+                except SystemExit as e:
+                    raise ScheduleError(str(e.code))
+                return remote_reply(ok=True, to=pl["label"], kind=pl["kind"], recips=pl["recips"],
+                                    service=pl["service"], name=pl["name"],
+                                    heartbeat_age=heartbeat_age(), mode=get_mode())
             try:
                 cid, guid, svc = resolve_one_chat(ctx, who)
             except SystemExit as e:
@@ -1436,6 +1688,8 @@ def cmd_schedule_remote(ctx, a):
             return remote_reply(ok=True, to=ctx.chat_label(cid), guid=guid, service=svc,
                                 heartbeat_age=heartbeat_age(), mode=get_mode())
         if a.op == "enqueue":
+            if _reply_protocol < 2 and isinstance(req.get("entry"), dict) and req["entry"].get("recips"):
+                raise ScheduleError("new-conversation entries need protocol 2")
             eid, created = q_enqueue(req.get("entry"))
             return remote_reply(ok=True, id=eid, created=created)
         if a.op == "list":
@@ -1450,11 +1704,11 @@ def cmd_schedule_remote(ctx, a):
         return remote_reply(ok=False, error=str(e))
 
 
-def remote_call(name, t, op, payload, timeout=None):
+def remote_call(name, t, op, payload, timeout=None, protocol=1):
     cmd = [*SSH_CMD, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=10",
            "-o", "ServerAliveCountMax=3", t["ssh"], t["python"], t["bluebubble"], "schedule", "remote", op]
     try:
-        r = subprocess.run(cmd, input=json.dumps({"protocol": PROTOCOL, **payload}, ensure_ascii=False),
+        r = subprocess.run(cmd, input=json.dumps({"protocol": protocol, **payload}, ensure_ascii=False),
                            capture_output=True, text=True, timeout=timeout or REMOTE_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise ScheduleError(f"{name} didn't answer within {timeout or REMOTE_TIMEOUT}s.", "timeout")
@@ -1467,7 +1721,7 @@ def remote_call(name, t, op, payload, timeout=None):
     except (ValueError, IndexError):
         raise ScheduleError(f"bluebubble on {name} is missing or broken; run `bluebubble.py schedule setup {name}`. "
                             f"({(r.stderr or r.stdout).strip()[-300:]})", "broken")
-    if resp.get("protocol") != PROTOCOL:
+    if resp.get("protocol") != protocol:
         raise ScheduleError(f"bluebubble on {name} is a different version; run `bluebubble.py schedule setup {name}`.",
                             "protocol")
     if not resp.get("ok"):
@@ -1500,7 +1754,27 @@ def cmd_schedule_add(ctx, a):
             raise ScheduleError("Refusing to schedule an empty message.")
         send_at = parse_at(a.at)
         eid = new_entry_id(send_at)
-        if name == "local":
+        is_new = bool(a.new or a.service or a.name)
+        if a.name and not a.new:
+            raise ScheduleError("--name is for new groups; add --new.")
+        if is_new and a.who.startswith("any;"):
+            raise ScheduleError("--new/--service take people (names, numbers, emails), not a chat guid.")
+        recips = group_name = None
+        if is_new:
+            if name == "local":
+                try:
+                    pl = plan_new(ctx, a.who, a.service, a.new, text, a.name)
+                except SystemExit as e:
+                    raise ScheduleError(str(e.code))
+                age, where = heartbeat_age(), "this Mac"
+            else:
+                pl = remote_call(name, t, "preview", {"who": a.who, "new": True, "service": a.service,
+                                                      "name": a.name, "text": text}, protocol=2)
+                age, where = pl.get("heartbeat_age"), name
+            recips, group_name = [list(x) for x in pl["recips"]], pl["name"]
+            to, guid, svc = pl["label"] if "label" in pl else pl["to"], None, pl["service"]
+            new_lines = new_summary_lines({**pl, "label": to})
+        elif name == "local":
             if a.who.startswith("any;"):
                 row = ctx.db.execute("select ROWID, guid, service_name from chat where guid=?", (a.who,)).fetchone()
                 if not row:
@@ -1525,9 +1799,12 @@ def cmd_schedule_add(ctx, a):
              "created_tz": local_zone_name() or dt.datetime.now().astimezone().strftime("%z"),
              "who": a.who, "to": to, "guid": guid, "service": svc, "text": text,
              "approved_by": mode, "origin": socket.gethostname()}
+    if recips:
+        entry.update(recips=recips, group_name=group_name)
     base.update(id=eid, to=to, guid=guid, text=text, send_at=entry["send_at"])
     when = fmt_local(entry["send_at"])
-    summary = f"To: {to} ({svc})\nWhen: {when}\nFrom: {'this Mac' if name == 'local' else name}\n\n{text}"
+    head = "\n".join(new_lines) if recips else f"To: {to} ({svc})"
+    summary = f"{head}\nWhen: {when}\nFrom: {'this Mac' if name == 'local' else name}\n\n{text}"
     if a.dry_run:
         if a.json:
             print(json.dumps({"dry_run": True, "target": name, **entry}, ensure_ascii=False, indent=1))
@@ -1547,11 +1824,12 @@ def cmd_schedule_add(ctx, a):
         if name == "local":
             q_enqueue(entry)
         else:
+            proto = 2 if recips else 1
             try:
-                remote_call(name, t, "enqueue", {"entry": entry})
+                remote_call(name, t, "enqueue", {"entry": entry}, protocol=proto)
             except ScheduleError as e:
                 if e.kind == "unreachable":
-                    remote_call(name, t, "enqueue", {"entry": entry})  # same id: can't double-queue
+                    remote_call(name, t, "enqueue", {"entry": entry}, protocol=proto)  # same id: can't double-queue
                 else:
                     raise
     except ScheduleError as e:
@@ -1732,6 +2010,7 @@ def main():
                    help="start a conversation: people with no thread yet, or a new group of \"A, B, C\"")
     w.add_argument("--service", choices=SERVICES[1:],
                    help="one person only: send over this service (sms/rcs for Android)")
+    w.add_argument("--name", help="with --new: name the new group")
     w.add_argument("--dry-run", action="store_true")
     mo = sp.add_parser("mode"); mo.add_argument("new", nargs="?", choices=MODES)
     sc = sp.add_parser("schedule", help="send a text later, from this Mac or an always-on one")
@@ -1741,6 +2020,9 @@ def main():
     sa.add_argument("--at", required=True, help="'2026-11-30 09:00', '9am', 'tomorrow 9am', '+30m', '+1d'")
     sa.add_argument("--on", help="target: local or a name from `schedule setup`")
     sa.add_argument("--file", action="append", metavar="PATH", help=argparse.SUPPRESS)
+    sa.add_argument("--new", action="store_true", help="start a new conversation or group when it sends")
+    sa.add_argument("--service", choices=SERVICES[1:], help="one person only: send over this service")
+    sa.add_argument("--name", help="name for the new group (with --new)")
     sa.add_argument("--dry-run", action="store_true")
     sl = ssp.add_parser("list"); sl.add_argument("--on"); sl.add_argument("--all", action="store_true")
     sx = ssp.add_parser("cancel"); sx.add_argument("id"); sx.add_argument("--on")

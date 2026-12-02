@@ -15,10 +15,10 @@ bluebubble.py read "<name|number|group|A, B>" [--limit 50] [--since 7d|2026-11-0
 bluebubble.py search "<text>" [--who "<name>"] [--since 30d] [--limit 30]
 bluebubble.py unread [--limit 30]
 bluebubble.py send "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
-bluebubble.py send "<A, B, +15551234567>" "<text>" --new [--dry-run]  # new group, or first text to someone
+bluebubble.py send "<A, B, +15551234567>" "<text>" --new [--name "<group name>"] [--dry-run]  # new group / first text
 bluebubble.py send "<name|number>" "<text>" --service sms|rcs|imessage  # one person over that service
 bluebubble.py mode [read|hitl|yolo]                  # show / change write mode
-bluebubble.py schedule add "<who>" "<text>" --at "tomorrow 9am|9:30pm|+30m|2026-11-30 09:00" [--on local|<target>] [--dry-run]
+bluebubble.py schedule add "<who>" "<text>" --at "tomorrow 9am|9:30pm|+30m|2026-11-30 09:00" [--new [--name N] | --service S] [--on local|<target>] [--dry-run]
 bluebubble.py schedule list [--on <target>] [--all]  # scheduled texts + their state
 bluebubble.py schedule cancel <id> [--on <target>]   # only while pending
 bluebubble.py schedule doctor [--on <target>]        # is the sending Mac able to send on time?
@@ -48,7 +48,9 @@ bluebubble.py --json <cmd> ...                       # structured output
 - `--service sms|rcs` forces a green bubble for one person (Android, or someone who left iPhone).
 - If the send reports that it couldn't press Send, the text is waiting in a Messages window. Tell the
   user to press Send or grant Accessibility. Don't retry, or it may go out twice.
-- A new group can't be named, and scheduling only works for existing chats.
+- `--name` names a new group (only with `--new`, two or more people). If naming fails, exit code 2: the
+  message WAS sent; tell the user to name it in Messages. Don't resend.
+- `schedule add` takes the same `--new`, `--name`, `--service`; the chat is created when it sends.
 
 ## Scheduling
 - Schedule only what the user asked for, at the time they asked. Approval (hitl) happens at schedule time.
