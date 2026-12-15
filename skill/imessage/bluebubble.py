@@ -1277,7 +1277,12 @@ def cmd_wa_send(ctx, a):
 
 def cmd_wa_passthrough(ctx, a):
     """link / status / logout run the bridge in this terminal (link shows a QR code)."""
-    r = subprocess.run([bridge_path(), a.wcmd, *(["--phone", a.phone] if getattr(a, "phone", None) else [])])
+    args = []
+    if a.wcmd == "link" and a.phone:
+        args = ["--phone", a.phone]
+    elif a.wcmd == "link" and not a.terminal:
+        args = ["--qr-image", os.path.join(CFG_DIR, "whatsapp", "link-qr.png")]
+    r = subprocess.run([bridge_path(), a.wcmd, *args])
     raise SystemExit(r.returncode)
 
 
@@ -2247,7 +2252,9 @@ def main():
     ws = wsp.add_parser("send"); ws.add_argument("who"); ws.add_argument("text", nargs="?", default="")
     ws.add_argument("--file", action="append", metavar="PATH", help="attach a file (repeatable); text becomes its caption")
     ws.add_argument("--dry-run", action="store_true")
-    wsp.add_parser("link").add_argument("--phone", help="pair with a code for this number instead of a QR code")
+    wl = wsp.add_parser("link", help="pair once; the QR code opens as an image")
+    wl.add_argument("--phone", help="pair with a code for this number instead of a QR code")
+    wl.add_argument("--terminal", action="store_true", help="print the QR code in the terminal instead")
     wsp.add_parser("status"); wsp.add_parser("logout")
     for x in (c, r, s, u, w, mo, sa, sl, sx, su, sd, si, srd, sr, wc, ws):
         x.add_argument("--json", action="store_true", default=argparse.SUPPRESS)

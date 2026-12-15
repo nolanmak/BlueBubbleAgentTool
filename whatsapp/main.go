@@ -24,8 +24,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -37,6 +39,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"rsc.io/qr"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -283,9 +286,34 @@ func connected(ctx context.Context) *whatsmeow.Client {
 	return cli
 }
 
+// writeQRImage saves a pairing QR code as a PNG big enough to scan from a
+// screen. It's readable only by you: while valid it can link your account.
+func writeQRImage(code, path string) error {
+	c, err := qr.Encode(code, qr.L)
+	if err != nil {
+		return err
+	}
+	c.Scale = 8
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, c.PNG(), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func showImage(path string) {
+	if runtime.GOOS == "darwin" {
+		exec.Command("open", path).Run()
+	}
+}
+
 func cmdLink(ctx context.Context, args []string) {
 	fs := flag.NewFlagSet("link", flag.ExitOnError)
 	phone := fs.String("phone", "", "pair with a code for this number instead of a QR code")
+	qrImage := fs.String("qr-image", "", "also save each QR code to this PNG and open it")
 	fs.Parse(args)
 	dev, err := openDevice(ctx)
 	if err != nil {
@@ -319,10 +347,20 @@ func cmdLink(ctx context.Context, args []string) {
 				fail(exitFailed, "pairing code: %v", err)
 			}
 			fmt.Printf("On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead.\nEnter this code: %s\n", code)
+		case evt.Event == "code" && *qrImage != "":
+			if err := writeQRImage(evt.Code, *qrImage); err != nil {
+				fail(exitFailed, "QR image: %v", err)
+			}
+			showImage(*qrImage)
+			fmt.Printf("QR code opened in Preview (%s). It changes every ~20s and reopens with the new one.\n"+
+				"On your phone: WhatsApp > Settings > Linked devices > Link a device, then scan it.\n", *qrImage)
 		case evt.Event == "code":
 			fmt.Println("On your phone: WhatsApp > Settings > Linked devices > Link a device, then scan:")
 			qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
 		case evt == whatsmeow.QRChannelSuccess:
+			if *qrImage != "" {
+				os.Remove(*qrImage)
+			}
 			// Give the phone a moment to finish the handshake before we disconnect.
 			time.Sleep(3 * time.Second)
 			fmt.Printf("Linked as %s.\n", cli.Store.ID.ToNonAD())

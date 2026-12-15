@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,28 @@ func TestDeliverMissingFileFailsBeforeSending(t *testing.T) {
 	}
 	if rs := lines(t, &buf); rs[0].Status != "failed" || len(f.sent) != 0 {
 		t.Fatalf("results = %+v sent=%d", rs, len(f.sent))
+	}
+}
+
+func TestWriteQRImage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qr", "link-qr.png")
+	if err := writeQRImage("2@abc,def,ghi,jkl", path); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatalf("not a PNG: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != b.Dy() || b.Dx() < 200 {
+		t.Fatalf("QR image is %dx%d; want a square of at least 200px", b.Dx(), b.Dy())
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Fatalf("QR image mode %v; want 0600", st.Mode().Perm())
 	}
 }

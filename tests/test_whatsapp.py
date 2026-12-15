@@ -222,7 +222,14 @@ class WAPassThrough(WABase):
     def test_status_and_link_go_to_the_bridge(self):
         self.run_cli("wa", "status")
         self.run_cli("wa", "link", "--phone", "+15551234567")
-        self.assertEqual(self.bridge_calls(), [["status"], ["link", "--phone", "+15551234567"]])
+        self.run_cli("wa", "link", "--terminal")
+        self.assertEqual(self.bridge_calls(), [["status"], ["link", "--phone", "+15551234567"], ["link"]])
+
+    def test_plain_link_shows_qr_as_an_image(self):
+        # A QR code printed in an agent's terminal is too tall to see whole, so it opens as an image.
+        self.run_cli("wa", "link")
+        qr = os.path.join(self.env["BUBBLE_CONFIG_DIR"], "whatsapp", "link-qr.png")
+        self.assertEqual(self.bridge_calls(), [["link", "--qr-image", qr]])
 
 
 if __name__ == "__main__":

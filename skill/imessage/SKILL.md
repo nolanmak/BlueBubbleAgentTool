@@ -94,6 +94,6 @@ bluebubble.py wa status                    # is WhatsApp linked on this Mac
 - Sends go through wa-bridge, a linked device (like WhatsApp Web). The same write modes, approval dialog and sent.log apply.
 - Names must match a chat's whole name (case, emoji and invisible marks ignored). If two chats share a name, the error lists their IDs: ask the user which one, then send by ID.
 - With files, the text becomes the first file's caption. `.mov` goes as a document; convert to MP4 first if it should play inline.
-- "Not linked": tell the user to run `! bluebubble.py wa link` (QR code) or `! bluebubble.py wa link --phone +1...` (pairing code). Never run `link` or `logout` yourself.
+- "Not linked": linking needs the user's phone. Only when the user asks, run `bluebubble.py wa link` in the background: the QR code opens in Preview (a terminal QR is too tall to see whole), and the user scans it under WhatsApp > Settings > Linked devices. `--phone +1...` gives a pairing code instead. Never run `logout` unless asked.
 - A failure lists what already went out. Don't resend those.
 - Always `--dry-run` first for groups. A WhatsApp group can have 100+ people.

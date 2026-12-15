@@ -88,7 +88,7 @@ How it behaves:
 `bluebubble.py wa` sends on WhatsApp through **wa-bridge**, a small Go program in `whatsapp/` built on [whatsmeow](https://github.com/tulir/whatsmeow). It pairs once as a WhatsApp *linked device*, the same way WhatsApp Web does. After that it can send to any chat, and the WhatsApp app doesn't need to be open. Chat names come from the WhatsApp Mac app's local database, read-only.
 
 ```bash
-bluebubble.py wa link [--phone +15551234567]   # once: scan the QR code (or enter a pairing code) on your phone
+bluebubble.py wa link [--phone +15551234567 | --terminal]   # once: scan the QR code (opens in Preview), or use a pairing code
 bluebubble.py wa status                        # linked? as whom
 bluebubble.py wa chats [--limit 30]            # chats you can send to, with their IDs
 bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
