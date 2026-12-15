@@ -97,3 +97,5 @@ bluebubble.py wa status                    # is WhatsApp linked on this Mac
 - "Not linked": linking needs the user's phone. Only when the user asks, run `bluebubble.py wa link` in the background: the QR code opens in Preview (a terminal QR is too tall to see whole), and the user scans it under WhatsApp > Settings > Linked devices. `--phone +1...` gives a pairing code instead. Never run `logout` unless asked.
 - A failure lists what already went out. Don't resend those.
 - Always `--dry-run` first for groups. A WhatsApp group can have 100+ people.
+- Several Macs can share one linked device through a key hub (`wa hub`). Never copy `~/.config/bluebubble/whatsapp/session.db` between Macs yourself. The keys change on every send, and a stale copy makes messages arrive as "Waiting for this message".
+- "another Mac is sending": wait a minute and try once more. "couldn't upload its keys": tell the user to run `bluebubble.py wa hub --push` on the Mac named in the error. Don't send from another Mac meanwhile.

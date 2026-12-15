@@ -1,6 +1,6 @@
 """WhatsApp commands, against a synthetic ChatStorage.sqlite and a fake wa-bridge.
 No real WhatsApp account or message is touched."""
-import json, os, sqlite3, subprocess, sys, tempfile, textwrap, unittest
+import json, os, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "skill", "imessage", "bluebubble.py")
@@ -14,6 +14,13 @@ FAKE_BRIDGE = textwrap.dedent("""\
     with open(os.environ["FAKE_BRIDGE_LOG"], "a") as f:
         f.write(json.dumps(sys.argv[1:]) + "\\n")
     behavior = os.environ.get("FAKE_BRIDGE", "ok")
+    session = os.environ.get("BUBBLE_WA_SESSION")
+    if sys.argv[1] == "send" and session:
+        seen = open(session, "rb").read() if os.path.exists(session) else b"<none>"
+        with open(os.environ["FAKE_BRIDGE_LOG"] + ".seen", "ab") as f:
+            f.write(seen + b"\\n")
+        with open(session, "ab") as f:
+            f.write(b"+sent")
     if behavior == "notlinked":
         sys.stderr.write("not linked: run `bluebubble.py wa link` first\\n"); sys.exit(3)
     args = sys.argv[2:]
@@ -234,3 +241,149 @@ class WAPassThrough(WABase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FAKE_HUB_SSH = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    # Fake ssh: runs the remote script locally with HOME set to the fake hub's home.
+    import os, subprocess, sys
+    args = sys.argv[1:]
+    while args and args[0] == "-o":
+        args = args[2:]
+    dest, script = args[0], args[1]
+    with open(os.environ["FAKE_SSH_LOG"], "a") as f:
+        f.write(dest + "\\n")
+    if os.environ.get("FAKE_SSH_DOWN"):
+        sys.stderr.write("ssh: connect to host %s: Operation timed out\\n" % dest); sys.exit(255)
+    if os.environ.get("FAKE_SSH_FAIL_UPLOAD") and "session.db.up" in script:
+        sys.stderr.write("disk full\\n"); sys.exit(1)
+    r = subprocess.run(["sh", "-c", script], env=dict(os.environ, HOME=os.environ["FAKE_HUB_HOME"]),
+                       stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer)
+    sys.exit(r.returncode)
+""")
+
+
+class WAHub(WABase):
+    """Several Macs share one linked device; the mini holds the master keys."""
+
+    def setUp(self):
+        super().setUp()
+        d = self.tmp.name
+        self.hub_home = os.path.join(d, "hub-home")
+        self.hub_dir = os.path.join(self.hub_home, ".config", "bluebubble", "whatsapp")
+        os.makedirs(self.hub_dir)
+        with open(os.path.join(self.hub_dir, "session.db"), "wb") as f:
+            f.write(b"KEYS-v1")
+        fake = os.path.join(d, "fake_ssh.py")
+        with open(fake, "w") as f:
+            f.write(FAKE_HUB_SSH.replace("/usr/bin/env python3", sys.executable))
+        self.ssh_log = os.path.join(d, "ssh.log")
+        self.env.update(BUBBLE_SSH=f"{sys.executable} {fake}", FAKE_HUB_HOME=self.hub_home,
+                        FAKE_SSH_LOG=self.ssh_log, BUBBLE_WA_LOCK_WAIT="1")
+        self.local_session = os.path.join(self.env["BUBBLE_CONFIG_DIR"], "whatsapp", "session.db")
+        self.set_mode("yolo")
+        self.assertEqual(self.run_cli("wa", "hub", "mini").returncode, 0)
+
+    def hub_keys(self):
+        with open(os.path.join(self.hub_dir, "session.db"), "rb") as f:
+            return f.read()
+
+    def seen(self):
+        with open(self.log + ".seen", "rb") as f:
+            return f.read().splitlines()
+
+    def lock(self):
+        return os.path.join(self.hub_dir, "hub.lock")
+
+    def hold_lock(self, age_s=0, upload_failed=False):
+        os.makedirs(self.lock())
+        with open(os.path.join(self.lock(), "owner.json"), "w") as f:
+            json.dump({"host": "air", "time": time.time() - age_s, "upload_failed": upload_failed}, f)
+
+    def test_hub_setting_shows_and_clears(self):
+        self.assertIn("mini", self.run_cli("wa", "hub").stdout)
+        self.assertEqual(self.run_cli("wa", "hub", "--off").returncode, 0)
+        self.assertIn("no hub", self.run_cli("wa", "hub").stdout)
+
+    def test_send_downloads_then_uploads_keys_and_unlocks(self):
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.seen(), [b"KEYS-v1"])           # sent with the hub's newest keys
+        self.assertEqual(self.hub_keys(), b"KEYS-v1+sent")    # and the advanced keys went back
+        self.assertFalse(os.path.exists(self.lock()))
+        self.assertEqual(os.stat(self.local_session).st_mode & 0o777, 0o600)
+        # a second send starts from what the first one left
+        self.run_cli("wa", "send", "Chris Crimi", "again")
+        self.assertEqual(self.seen()[-1], b"KEYS-v1+sent")
+
+    def test_dry_run_does_not_touch_the_hub(self):
+        self.run_cli("wa", "send", "Chris Crimi", "hi", "--dry-run")
+        self.assertFalse(os.path.exists(self.ssh_log))
+
+    def test_busy_hub_waits_then_refuses(self):
+        self.hold_lock()
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("another Mac is sending", r.stderr)
+        self.assertEqual(self.bridge_calls(), [])
+        self.assertTrue(os.path.exists(self.lock()))  # someone else's lock is left alone
+
+    def test_stale_lock_is_broken(self):
+        self.hold_lock(age_s=3600)
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.lock()))
+
+    def test_unreachable_hub_sends_nothing(self):
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi", FAKE_SSH_DOWN="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Can't reach the WhatsApp key hub (mini)", r.stderr)
+        self.assertEqual(self.bridge_calls(), [])
+
+    def test_failed_upload_keeps_everyone_else_out_until_push(self):
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi", FAKE_SSH_FAIL_UPLOAD="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("was sent", r.stderr)
+        self.assertIn("wa hub --push", r.stderr)
+        self.assertEqual(self.hub_keys(), b"KEYS-v1")  # hub still has the old keys...
+        self.assertTrue(os.path.exists(self.lock()))   # ...so the lock stays, marked
+        with open(os.path.join(self.lock(), "owner.json")) as f:
+            self.assertTrue(json.load(f)["upload_failed"])
+        # Even an old marked lock is never broken: sending with the hub's stale keys would fail.
+        with open(os.path.join(self.lock(), "owner.json"), "w") as f:
+            json.dump({"host": "laptop", "time": time.time() - 3600, "upload_failed": True}, f)
+        r2 = self.run_cli("wa", "send", "Chris Crimi", "hi")
+        self.assertIn("wa hub --push", r2.stderr)
+        self.assertEqual(len(self.bridge_calls()), 1)
+        # --push from the Mac with the newest keys repairs the hub
+        self.assertEqual(self.run_cli("wa", "hub", "--push").returncode, 0)
+        self.assertEqual(self.hub_keys(), b"KEYS-v1+sent")
+        self.assertFalse(os.path.exists(self.lock()))
+
+    def test_failed_send_still_uploads_keys(self):
+        pdf = os.path.join(self.tmp.name, "b.pdf")
+        with open(pdf, "wb") as f:
+            f.write(b"%PDF-1.7")
+        r = self.run_cli("wa", "send", "Chris Crimi", "--file", self.video, "--file", pdf, FAKE_BRIDGE="fail2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.hub_keys(), b"KEYS-v1+sent")
+        self.assertFalse(os.path.exists(self.lock()))
+
+
+class WALocalLock(WABase):
+    """On the hub itself (no hub set), sends take the same lock other Macs use."""
+
+    def test_held_lock_blocks_a_local_send(self):
+        self.set_mode("yolo")
+        lock = os.path.join(self.env["BUBBLE_CONFIG_DIR"], "whatsapp", "hub.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "owner.json"), "w") as f:
+            json.dump({"host": "laptop", "time": time.time(), "upload_failed": False}, f)
+        r = self.run_cli("wa", "send", "Chris Crimi", "hi", BUBBLE_WA_LOCK_WAIT="1")
+        self.assertIn("another Mac is sending", r.stderr)
+        self.assertEqual(self.bridge_calls(), [])
+
+    def test_local_send_releases_lock(self):
+        self.set_mode("yolo")
+        self.assertEqual(self.run_cli("wa", "send", "Chris Crimi", "hi").returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.env["BUBBLE_CONFIG_DIR"], "whatsapp", "hub.lock")))

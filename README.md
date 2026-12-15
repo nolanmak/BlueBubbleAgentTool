@@ -101,6 +101,27 @@ bluebubble.py wa logout                        # unlink this Mac
 - **Confirmation.** A send counts as done once WhatsApp's server accepts it. The bridge stops at the first failure and the CLI lists what already went out, so nothing is sent twice.
 - **Your keys.** The pairing lives in `~/.config/bluebubble/whatsapp/session.db` (owner-only). Anyone with that file can send as you. Unlink with `wa logout`, or from your phone under **Linked devices**.
 
+### Several Macs, one linked device
+
+WhatsApp allows only a few linked devices. To send from several Macs without using more slots, copy one Mac's pairing to the others and let an always-on Mac hold the master keys:
+
+```bash
+bluebubble.py wa hub mini      # on every Mac except the hub: sync keys through the Mac at `ssh mini`
+bluebubble.py wa hub           # show the setting; --off stops syncing
+bluebubble.py wa hub --push    # upload this Mac's keys to the hub and clear its lock (after a failed upload)
+```
+
+The keys change with every message sent (that's how WhatsApp's encryption works). If two Macs send from the same old copy, the second one's messages get through to WhatsApp's server but show as "Waiting for this message". With a hub set, each send:
+
+1. Takes a lock on the hub. On the hub itself, a send takes the same lock locally, so sends never overlap.
+2. Downloads the newest keys.
+3. Sends.
+4. Uploads the keys and unlocks.
+
+- **Hub down:** if the hub can't be reached, nothing is sent.
+- **Failed upload:** if a send works but its keys can't be uploaded, the lock stays on the hub, marked, and every other Mac refuses to send until `wa hub --push` runs on that Mac.
+- **Crashed send:** a lock left by a crash is cleared after 15 minutes.
+
 > **Unofficial client.** whatsmeow isn't made by WhatsApp, and using it breaks WhatsApp's terms. Light personal use is rarely flagged, but WhatsApp can ban accounts that use it. Don't use it for bulk or automated outreach.
 
 ## Write modes
