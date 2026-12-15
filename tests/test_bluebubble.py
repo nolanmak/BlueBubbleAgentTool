@@ -1,5 +1,7 @@
 """Tests run against a synthetic chat.db + AddressBook; no real messages are touched."""
-import json, os, sqlite3, subprocess, sys, tempfile, unittest
+import io, json, os, sqlite3, subprocess, sys, tempfile, unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import Mock, patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "skill", "imessage", "bluebubble.py")
@@ -100,6 +102,80 @@ class Unit(unittest.TestCase):
     def test_norm(self):
         self.assertEqual(imsg.norm("+1 (555) 000-1111"), "5550001111")
         self.assertEqual(imsg.norm("A@B.com"), "a@b.com")
+
+
+class MessagesAccess(Base):
+    def run_denied(self, *, connect_error=None, db=None, file_error=None, as_json=True,
+                   interactive=False, answer="", host_process="1 /Applications/Ghostty.app/Contents/MacOS/ghostty"):
+        args = ["bluebubble.py", "search", "hello", "--since", "5d"]
+        if as_json:
+            args.append("--json")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        process = Mock(stdout=host_process + "\n")
+        with patch.object(sys, "argv", args), patch.object(sys, "platform", "darwin"), \
+                patch.object(imsg.os, "getppid", return_value=42), \
+                patch.object(imsg.sqlite3, "connect", return_value=db, side_effect=connect_error), \
+                patch("builtins.open", side_effect=file_error), \
+                patch("builtins.input", return_value=answer) as prompt, \
+                patch.object(imsg.subprocess, "run", return_value=process) as run, \
+                redirect_stdout(stdout), redirect_stderr(stderr), \
+                patch.object(sys.stdin, "isatty", return_value=interactive), \
+                patch.object(stderr, "isatty", return_value=interactive):
+            with self.assertRaises(SystemExit) as exited:
+                imsg.main()
+        self.assertEqual(exited.exception.code, 1)
+        return stdout.getvalue(), stderr.getvalue(), prompt, run
+
+    def test_sqlite_auth_on_open_and_first_query(self):
+        error = sqlite3.DatabaseError("authorization denied")
+        for at_open in (True, False):
+            with self.subTest(at_open=at_open):
+                db = Mock()
+                db.execute.side_effect = error
+                out, err, prompt, run = self.run_denied(connect_error=error if at_open else None, db=db)
+                result = json.loads(out)
+                self.assertEqual(result["code"], "messages_permission_denied")
+                self.assertIn("Ghostty", result["error"])
+                self.assertIn("Full Disk Access", result["error"])
+                self.assertEqual(err, "")
+                prompt.assert_not_called()
+                self.assertTrue(all(call.args[0][0] == "/bin/ps" for call in run.call_args_list))
+
+    def test_cantopen_with_file_permission_denial_offers_settings(self):
+        out, err, prompt, run = self.run_denied(
+            connect_error=sqlite3.OperationalError("unable to open database file"),
+            file_error=PermissionError(1, "Operation not permitted"),
+            as_json=False, interactive=True, answer="y")
+        self.assertEqual(out, "")
+        self.assertIn("Full Disk Access", err)
+        prompt.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0], "/usr/bin/open")
+        self.assertIn("Privacy_AllFiles", run.call_args.args[0][1])
+
+    def test_unknown_host_guides_user_without_prompting(self):
+        error = sqlite3.DatabaseError("custom SQLite error")
+        error.sqlite_errorcode = sqlite3.SQLITE_AUTH
+        out, err, prompt, _ = self.run_denied(
+            connect_error=error, as_json=False, host_process="1 /bin/zsh")
+        self.assertEqual(out, "")
+        self.assertIn("app you used to launch", err)
+        self.assertIn("quit and reopen", err)
+        prompt.assert_not_called()
+
+    def test_missing_and_invalid_database_have_no_permission_guidance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for contents in (None, b"invalid database"):
+                with self.subTest(contents=contents):
+                    path = os.path.join(directory, "bad.db")
+                    if contents is not None:
+                        with open(path, "wb") as f:
+                            f.write(contents)
+                    with patch.dict(self.env, BUBBLE_DB=path):
+                        result = self.run_cli("--json", "search", "hello")
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(json.loads(result.stdout)["code"], "messages_database_error")
+                    self.assertNotIn("Full Disk Access", result.stdout + result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 class Read(Base):

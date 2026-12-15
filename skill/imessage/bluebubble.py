@@ -25,10 +25,81 @@ DIALOG_TIMEOUT = int(os.environ.get("BUBBLE_DIALOG_TIMEOUT", "120"))
 
 
 def connect():
+    return sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+
+
+def messages_permission_denied(error):
+    if sys.platform != "darwin":
+        return False
+    # Older Python versions expose the message but omit sqlite_errorcode.
+    code = getattr(error, "sqlite_errorcode", 0) & 0xff
+    detail = str(error).casefold()
+    if code in (sqlite3.SQLITE_AUTH, sqlite3.SQLITE_PERM) or detail == "authorization denied":
+        return True
+    if code not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR) and detail != "unable to open database file":
+        return False
+    # SQLite can hide the filesystem error behind a generic open or I/O error.
     try:
-        return sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-    except sqlite3.OperationalError as e:
-        sys.exit(f"Can't open {DB} ({e}). Grant Full Disk Access to your terminal app.")
+        with open(DB, "rb"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def messages_host_app():
+    """Look for an app bundle executable in the process ancestry."""
+    pid = os.getppid()
+    while pid > 1:
+        try:
+            result = subprocess.run(
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "ppid=", "-o", "comm="],
+                capture_output=True, text=True, check=True, timeout=1)
+            parent, executable = result.stdout.strip().split(maxsplit=1)
+            parent = int(parent)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        match = re.fullmatch(r"(/.+?\.app)/Contents/MacOS/[^/]+", executable)
+        if match:
+            bundle = match.group(1)
+            # An embedded helper or app does not establish the responsible app.
+            if ".app/" not in bundle:
+                return os.path.basename(bundle)[:-4]
+        if parent == pid:
+            return None
+        pid = parent
+    return None
+
+
+def messages_database_error(error):
+    if not messages_permission_denied(error):
+        return ("messages_database_error",
+                f"Can't read the Messages database at {DB} ({error}). "
+                "Check that the path points to a valid Messages chat.db.")
+    host = messages_host_app()
+    app = host or "the app you used to launch the agent or this command (for example, your terminal)"
+    return ("messages_permission_denied",
+            "macOS denied access to the local Messages store. "
+            f"In System Settings → Privacy & Security → Full Disk Access, enable access for {app}. "
+            "You may need to quit and reopen that app before retrying.")
+
+
+def offer_full_disk_access_settings():
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return
+    print("Open Full Disk Access settings? [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input().strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return
+    if answer in ("y", "yes"):
+        try:
+            subprocess.run(["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                           check=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            print("Could not open System Settings. Open it manually using the steps above.", file=sys.stderr)
 
 
 def norm(h):
@@ -1700,6 +1771,9 @@ def cmd_schedule_remote(ctx, a):
             return remote_reply(ok=True, id=e["id"])
         if a.op == "doctor":
             return remote_reply(ok=True, checks=doctor_checks())
+    except sqlite3.Error as e:
+        code, message = messages_database_error(e)
+        return remote_reply(ok=False, error=message, code=code)
     except ScheduleError as e:
         return remote_reply(ok=False, error=str(e))
 
@@ -2041,7 +2115,17 @@ def main():
     else:
         fn = {"chats": cmd_chats, "read": cmd_read, "search": cmd_search, "unread": cmd_unread, "send": cmd_send,
               "mode": cmd_mode}[a.cmd]
-    fn(Ctx(), a)
+    try:
+        fn(Ctx(), a)
+    except sqlite3.Error as e:
+        code, message = messages_database_error(e)
+        if a.json:
+            print(json.dumps({"code": code, "error": message}, ensure_ascii=False))
+        else:
+            print(message, file=sys.stderr)
+            if code == "messages_permission_denied":
+                offer_full_disk_access_settings()
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -108,9 +108,16 @@ git clone https://github.com/nolanmak/BlueBubbleAgentTool ~/BlueBubbleAgentTool
 
 Then:
 
-1. **Full Disk Access.** Grant it to your terminal app (System Settings → Privacy & Security → Full Disk Access) so it can read `chat.db` and Contacts.
+1. **Full Disk Access.** In **System Settings → Privacy & Security → Full Disk Access**, enable the app hosting or launching the agent, such as Ghostty if you launched the agent from that terminal. You may need to quit and reopen the app before retrying.
 2. **Automation permission.** The first send asks to let your terminal control **Messages**. Allow it.
 3. **Ask your agent** things like *"what did Grace text me today?"* or *"text Book Club that I'm running late"*.
+
+If macOS denies access to the Messages store, the CLI exits with status 1. In an
+interactive terminal it offers to open the Full Disk Access pane. The user grants
+access there. With `--json`, the CLI writes an object to stdout with
+`"code": "messages_permission_denied"` and an `error` string containing the steps.
+Other Messages database failures, including a missing or invalid database, use
+`"code": "messages_database_error"` with the database path and SQLite detail.
 
 ## Why a CLI and not an MCP server?
 

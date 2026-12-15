@@ -6,8 +6,8 @@ description: Read and (when allowed) send the user's iMessages/SMS on this Mac �
 # iMessage
 
 CLI: `python3 ~/.claude/skills/imessage/bluebubble.py` — reads `~/Library/Messages/chat.db`
-in read-only mode and resolves names from macOS Contacts. Needs Full Disk Access for the
-terminal app (System Settings → Privacy & Security → Full Disk Access).
+in read-only mode and resolves names from macOS Contacts. The app hosting or launching the
+command needs Full Disk Access.
 
 ```bash
 bluebubble.py chats [--limit 20]                     # recent conversations + last message
@@ -24,6 +24,19 @@ bluebubble.py schedule cancel <id> [--on <target>]   # only while pending
 bluebubble.py schedule doctor [--on <target>]        # is the sending Mac able to send on time?
 bluebubble.py --json <cmd> ...                       # structured output
 ```
+
+## Messages access
+
+If a read exits with JSON code `messages_permission_denied` or says macOS denied access
+to the local Messages store, tell the user that the tool reads the Messages database on
+their Mac. Ask them to open **System Settings → Privacy & Security → Full Disk Access**
+and add or enable the app named in the diagnostic. If the CLI could not identify the app,
+ask what they used to open the agent. For example, if they launched it from Ghostty,
+enable Ghostty. The user approves the change in macOS and may need to quit and reopen
+that app. Retry the original read after the user confirms access is enabled.
+
+For `messages_database_error`, use the reported path and SQLite detail to diagnose the
+database failure.
 
 ## Write modes (stored in ~/.config/bluebubble/config.json, default hitl)
 - `read` — send refuses.
