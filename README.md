@@ -83,6 +83,26 @@ How it behaves:
 - `--new`, `--name` and `--service` work for scheduled texts too: the group is created (and named) when the text sends. With a remote target, the remote Mac resolves the recipients, and its runner's python needs the Accessibility grant to press Send. A remote Mac on an older version refuses these entries, so run `schedule setup <target>` again after updating. Existing guid-addressed entries keep working either way.
 - Text only for now; attachments can't be scheduled.
 
+## WhatsApp
+
+`bluebubble.py wa` sends on WhatsApp through **wa-bridge**, a small Go program in `whatsapp/` built on [whatsmeow](https://github.com/tulir/whatsmeow). It pairs once as a WhatsApp *linked device*, the same way WhatsApp Web does. After that it can send to any chat, and the WhatsApp app doesn't need to be open. Chat names come from the WhatsApp Mac app's local database, read-only.
+
+```bash
+bluebubble.py wa link [--phone +15551234567]   # once: scan the QR code (or enter a pairing code) on your phone
+bluebubble.py wa status                        # linked? as whom
+bluebubble.py wa chats [--limit 30]            # chats you can send to, with their IDs
+bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
+bluebubble.py wa logout                        # unlink this Mac
+```
+
+- **The same write modes and send log apply.** In `hitl` the dialog says it's a WhatsApp message.
+- **Matching is strict.** The whole chat name must match, ignoring case, emoji and the invisible marks WhatsApp adds to names. If two chats share a name, the send fails and lists their IDs; send by ID instead.
+- **Files.** With text plus files, the text becomes the first file's caption. MP4, JPEG and PNG show inline, and MP3, M4A, AAC and OGG go as audio. Everything else, including `.mov`, goes as a document so it arrives intact.
+- **Confirmation.** A send counts as done once WhatsApp's server accepts it. The bridge stops at the first failure and the CLI lists what already went out, so nothing is sent twice.
+- **Your keys.** The pairing lives in `~/.config/bluebubble/whatsapp/session.db` (owner-only). Anyone with that file can send as you. Unlink with `wa logout`, or from your phone under **Linked devices**.
+
+> **Unofficial client.** whatsmeow isn't made by WhatsApp, and using it breaks WhatsApp's terms. Light personal use is rarely flagged, but WhatsApp can ban accounts that use it. Don't use it for bulk or automated outreach.
+
 ## Write modes
 
 The mode is stored in `~/.config/bluebubble/config.json` and defaults to `hitl`.
@@ -106,6 +126,8 @@ git clone https://github.com/nolanmak/BlueBubbleAgentTool ~/BlueBubbleAgentTool
 ~/BlueBubbleAgentTool/install.sh        # symlinks the skill into ~/.claude/skills (and ~/.codex/skills if present)
 ```
 
+`install.sh` also builds `wa-bridge` if Go is installed (`brew install go`).
+
 Then:
 
 1. **Full Disk Access.** In **System Settings → Privacy & Security → Full Disk Access**, enable the app hosting or launching the agent, such as Ghostty if you launched the agent from that terminal. You may need to quit and reopen the app before retrying.
@@ -127,9 +149,10 @@ The safety gate is a native dialog that only a human can click. That works the s
 
 ```bash
 python3 -m unittest discover -s tests -v
+(cd whatsapp && go test ./...)
 ```
 
-The tests build a synthetic `chat.db` and AddressBook, so they never touch your real messages. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
+The tests build a synthetic `chat.db`, AddressBook and WhatsApp `ChatStorage.sqlite`, and use a fake `wa-bridge`, so they never touch your real messages or WhatsApp account. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK`, `BUBBLE_WA_DB`, `BUBBLE_WA_BRIDGE` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
 
 ## License
 

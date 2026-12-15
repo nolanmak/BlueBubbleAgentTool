@@ -1,6 +1,6 @@
 ---
 name: imessage
-description: Read and (when allowed) send the user's iMessages/SMS on this Mac — list recent chats, read a conversation, search message text, show unread, send a text. Use when the user asks what someone texted, to catch up on a thread, find a message, check unread texts, or text someone.
+description: Read and (when allowed) send the user's iMessages/SMS on this Mac, and send WhatsApp messages and files — list recent chats, read a conversation, search message text, show unread, send a text, post a file or video to a WhatsApp chat or group. Use when the user asks what someone texted, to catch up on a thread, find a message, check unread texts, text someone, or send something on WhatsApp.
 ---
 
 # iMessage
@@ -84,3 +84,16 @@ database failure.
 - Output is oldest → newest; newlines shown as `⏎`. Tapbacks are hidden.
 - Don't paste message content into external services without asking.
 - Quote only what's needed when answering; this is private data.
+
+## WhatsApp (`bluebubble.py wa ...`)
+```bash
+bluebubble.py wa chats [--limit 30]        # chats you can send to: name, [group|person], chat ID
+bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
+bluebubble.py wa status                    # is WhatsApp linked on this Mac
+```
+- Sends go through wa-bridge, a linked device (like WhatsApp Web). The same write modes, approval dialog and sent.log apply.
+- Names must match a chat's whole name (case, emoji and invisible marks ignored). If two chats share a name, the error lists their IDs: ask the user which one, then send by ID.
+- With files, the text becomes the first file's caption. `.mov` goes as a document; convert to MP4 first if it should play inline.
+- "Not linked": tell the user to run `! bluebubble.py wa link` (QR code) or `! bluebubble.py wa link --phone +1...` (pairing code). Never run `link` or `logout` yourself.
+- A failure lists what already went out. Don't resend those.
+- Always `--dry-run` first for groups. A WhatsApp group can have 100+ people.
