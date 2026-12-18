@@ -11,7 +11,7 @@
   bluebubble.py wa chats|send|link|status|logout ... # WhatsApp (see whatsapp/)
   --json on any command for machine output.
 """
-import argparse, datetime as dt, glob, json, os, re, shlex, sqlite3, subprocess, sys, time
+import argparse, datetime as dt, glob, json, os, re, shlex, sqlite3, subprocess, sys, time, urllib.parse
 
 DB = os.path.expanduser(os.environ.get("BUBBLE_DB", "~/Library/Messages/chat.db"))
 AB = os.path.expanduser(os.environ.get("BUBBLE_ADDRESSBOOK", "~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"))
@@ -1440,6 +1440,181 @@ def cmd_wa_passthrough(ctx, a):
     r = subprocess.run([bridge_path(), a.wcmd, *args], env=dict(os.environ, BUBBLE_WA_SESSION=WA_SESSION))
     raise SystemExit(r.returncode)
 
+# ---------- tapback reactions ----------
+# Messages' AppleScript has no reaction command, so `react` drives the app the way a person would:
+# open the exact message by its guid (imessage://open?message-guid=...), press Cmd-T for the Tapback
+# picker, then the reaction's number key. chat.db is the proof: a new reaction row from us must point
+# at that message's guid, or the command fails loudly. Needs Accessibility for the terminal app.
+
+REACTIONS = (("love", "❤️", ("heart", "loved")),
+             ("like", "👍", ("thumbsup", "thumbs-up", "liked")),
+             ("dislike", "👎", ("thumbsdown", "thumbs-down", "disliked")),
+             ("laugh", "😂", ("haha", "lol", "laughed")),
+             ("emphasize", "‼️", ("!!", "emphasized", "exclaim")),
+             ("question", "❓", ("?", "questioned")))
+REACT_DELAY = float(os.environ.get("BUBBLE_REACT_DELAY", "1.5"))
+REACT_SCRIPT = """on run argv
+  set k to item 1 of argv
+  tell application "Messages" to activate
+  tell application "System Events"
+    tell process "Messages"
+      repeat 30 times
+        if frontmost then exit repeat
+        delay 0.1
+      end repeat
+      if not frontmost then return "notfront"
+      keystroke "t" using command down
+      delay 0.6
+      keystroke k
+    end tell
+  end tell
+  return "pressed"
+end run"""
+
+
+def reaction(name):
+    """Canonical (name, chat.db associated_message_type, Tapback picker key) for a reaction or alias."""
+    q = (name or "").strip().lower()
+    for i, (canon, _emoji, aliases) in enumerate(REACTIONS):
+        if q == canon or q in aliases:
+            return canon, 2000 + i, str(i + 1)
+    raise ValueError(name)
+
+
+def reaction_emoji(canon):
+    return next(e for c, e, _ in REACTIONS if c == canon)
+
+
+def message_url(guid):
+    return "imessage://open?message-guid=" + urllib.parse.quote(guid, safe="-")
+
+
+def open_message(guid):
+    r = subprocess.run(["open", message_url(guid)], capture_output=True, text=True)
+    return r.returncode, r.stderr.strip()
+
+
+def clean_text(text, body, has_attachment):
+    t = (text or decode_body(body) or "").replace("￼", "").strip()
+    return t or ("[attachment]" if has_attachment else "")
+
+
+def pick_target(ctx, chat_id, match=None):
+    """(guid, text) of the newest message from the other side in this chat, skipping tapbacks;
+    with `match`, the newest one whose text contains it (case-insensitive). LookupError if none."""
+    want = (match or "").strip().lower()
+    for guid, text, body, att in ctx.db.execute(
+            "select m.guid, m.text, m.attributedBody, m.cache_has_attachments from message m "
+            "join chat_message_join cmj on cmj.message_id = m.ROWID "
+            "where cmj.chat_id=? and m.is_from_me=0 and coalesce(m.associated_message_type, 0)=0 "
+            "order by m.date desc limit 500", (chat_id,)):
+        t = clean_text(text, body, att)
+        if guid and t and (not want or want in t.lower()):
+            return guid, t
+    raise LookupError(match)
+
+
+def reaction_target(assoc):
+    """'p:0/GUID' or 'bp:GUID' -> 'GUID'."""
+    assoc = assoc or ""
+    return assoc.split("/", 1)[1] if "/" in assoc else assoc.split(":", 1)[-1]
+
+
+def my_reaction_on(ctx, chat_id, guid):
+    """The reaction type I currently have on `guid` (2000-2005), or None. 3000+ rows are removals."""
+    for assoc, kind in ctx.db.execute(
+            "select m.associated_message_guid, m.associated_message_type from message m "
+            "join chat_message_join cmj on cmj.message_id = m.ROWID "
+            "where cmj.chat_id=? and m.is_from_me=1 and m.associated_message_type between 2000 and 3006 "
+            "order by m.date desc", (chat_id,)):
+        if reaction_target(assoc) == guid:
+            return kind if kind < 3000 else None
+    return None
+
+
+def confirm_reaction_in_db(chat_id, target_guid, rtype, after_ns, wait_s):
+    """Poll chat.db for our new tapback. confirmed | wrong_target | wrong_reaction | unconfirmed."""
+    deadline = time.time() + wait_s
+    while True:
+        db = connect()
+        rows = db.execute(
+            "select m.associated_message_guid, m.associated_message_type from message m "
+            "join chat_message_join cmj on cmj.message_id = m.ROWID "
+            "where cmj.chat_id=? and m.is_from_me=1 and m.date>=? "
+            "and m.associated_message_type between 2000 and 3006", (chat_id, after_ns)).fetchall()
+        db.close()
+        hits = [(reaction_target(a), k) for a, k in rows]
+        if (target_guid, rtype) in hits:
+            return "confirmed", ""
+        for g, k in hits:
+            if g != target_guid:
+                return "wrong_target", f"reacted to message {g}, not {target_guid}"
+        for g, k in hits:
+            return "wrong_reaction", f"chat.db shows reaction type {k}, not {rtype}"
+        if time.time() >= deadline:
+            return "unconfirmed", f"no reaction in chat.db after {wait_s}s"
+        time.sleep(1)
+
+
+def cmd_react(ctx, a):
+    mode = get_mode()
+    base = {"action": "react", "mode": mode, "who": a.who, "reaction": a.reaction}
+    if mode == "read":
+        log_attempt(**base, status="refused", detail="read mode")
+        sys.exit("Write mode is 'read': reactions are disabled. The user can enable it with `bluebubble.py mode hitl`.")
+    try:
+        canon, rtype, key = reaction(a.reaction)
+    except ValueError:
+        sys.exit(f"Unknown reaction {a.reaction!r}. Use one of: {', '.join(c for c, _, _ in REACTIONS)}.")
+    if a.who.startswith("any;"):
+        row = ctx.db.execute("select ROWID, guid, service_name from chat where guid=?", (a.who,)).fetchone()
+        if not row:
+            sys.exit(f"No chat with guid {a.who}")
+        cid, _guid, _svc = row
+    else:
+        cid, _guid, _svc = resolve_one_chat(ctx, a.who)
+    label = ctx.chat_label(cid)
+    try:
+        tguid, text = pick_target(ctx, cid, a.match)
+    except LookupError:
+        sys.exit(f"No message from them in {label} matches {a.match!r}." if a.match
+                 else f"No message from them in {label} to react to.")
+    emoji = reaction_emoji(canon)
+    shown = text if len(text) <= 200 else text[:200] + "…"
+    summary = f"{emoji} {canon} on this message in {label}:\n“{shown}”"
+    base.update(to=label, target=tguid, text=text)
+    if my_reaction_on(ctx, cid, tguid) == rtype:
+        sys.exit(f"You already gave that message a {emoji} {canon}; reacting again would remove it.")
+    if a.dry_run:
+        print(f"[dry-run, mode={mode}] would react ->\n{summary}"); return
+    if mode == "hitl":
+        status, detail = human_confirm("Claude wants to react in iMessage", summary, ok="React")
+        if status != "approved":
+            log_attempt(**base, status=status, detail=detail, dialog_s=human_confirm.elapsed)
+            sys.exit(f"Not reacted: approval dialog {status}{': ' + detail if detail else ''}.")
+    start_ns = int((dt.datetime.now(dt.timezone.utc) - EPOCH).total_seconds() * 1e9) - 5 * 10**9
+    rc, err = open_message(tguid)
+    if rc != 0:
+        log_attempt(**base, status="error", detail=f"open: {err}")
+        sys.exit(f"Couldn't open the message in Messages: {err or rc}.")
+    time.sleep(REACT_DELAY)
+    rc, out, err = osa_args(REACT_SCRIPT, key)
+    if rc != 0 or out != "pressed":
+        why = "Messages didn't come to the front" if out == "notfront" else (err or out or f"exit {rc}")
+        log_attempt(**base, status="error", detail=why)
+        sys.exit(f"Couldn't press the Tapback keys ({why}). Give your terminal app Accessibility and "
+                 f"Automation (System Events) access in System Settings > Privacy & Security, then retry.")
+    status, detail = confirm_reaction_in_db(cid, tguid, rtype, start_ns, CONFIRM_WAIT)
+    log_attempt(**base, status=status, detail=detail)
+    if status == "confirmed":
+        print(f"Reacted {emoji} to {label}'s message (confirmed in chat.db)."); return
+    if status == "wrong_target":
+        sys.exit(f"The reaction landed on a different message than intended ({detail}). Open the chat in "
+                 f"Messages and tap that reaction again to remove it.")
+    if status == "wrong_reaction":
+        sys.exit(f"A different reaction landed on the message ({detail}). Check it in Messages.")
+    sys.exit(f"Not confirmed: {detail}. Check Messages before retrying.")
+
 
 # ---------- scheduling (docs/specs/message-scheduling.md) ----------
 
@@ -2382,6 +2557,10 @@ def main():
                    help="one person only: send over this service (sms/rcs for Android)")
     w.add_argument("--name", help="with --new: name the new group")
     w.add_argument("--dry-run", action="store_true")
+    rx = sp.add_parser("react", help="tapback a message: love, like, dislike, laugh, emphasize, question")
+    rx.add_argument("who"); rx.add_argument("reaction")
+    rx.add_argument("--match", help="react to their newest message containing this text (default: their newest)")
+    rx.add_argument("--dry-run", action="store_true")
     mo = sp.add_parser("mode"); mo.add_argument("new", nargs="?", choices=MODES)
     sc = sp.add_parser("schedule", help="send a text later, from this Mac or an always-on one")
     ssp = sc.add_subparsers(dest="scmd", required=True,
@@ -2415,7 +2594,7 @@ def main():
     wh.add_argument("dest", nargs="?", help="ssh destination of the hub, e.g. mini")
     wh.add_argument("--off", action="store_true", help="stop syncing through a hub")
     wh.add_argument("--push", action="store_true", help="upload this Mac's keys to the hub and clear its lock")
-    for x in (c, r, s, u, w, mo, sa, sl, sx, su, sd, si, srd, sr, wc, ws):
+    for x in (c, r, s, u, w, rx, mo, sa, sl, sx, su, sd, si, srd, sr, wc, ws):
         x.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     a = p.parse_args()
     if a.cmd == "wa":
@@ -2426,7 +2605,7 @@ def main():
               "run-due": cmd_schedule_run_due, "remote": cmd_schedule_remote}[a.scmd]
     else:
         fn = {"chats": cmd_chats, "read": cmd_read, "search": cmd_search, "unread": cmd_unread, "send": cmd_send,
-              "mode": cmd_mode}[a.cmd]
+              "react": cmd_react, "mode": cmd_mode}[a.cmd]
     try:
         fn(Ctx(), a)
     except sqlite3.Error as e:

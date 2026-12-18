@@ -1,8 +1,17 @@
 # BlueBubbleAgentTool
 
-Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send them only when you allow it**.
+Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send, react and schedule only when you allow it**. It can also send **WhatsApp** messages and files.
 
-`bluebubble` is a single-file Python CLI plus an agent skill. It reads `~/Library/Messages/chat.db` in read-only mode, resolves names from your macOS Contacts, and sends through Messages.app. There are no dependencies beyond the Python 3 that ships with macOS.
+`bluebubble` is a single-file Python CLI plus an agent skill. It reads `~/Library/Messages/chat.db` in read-only mode, resolves names from your macOS Contacts, and sends through Messages.app. There are no dependencies beyond the Python 3 that ships with macOS (WhatsApp uses a small bundled Go helper).
+
+What it does:
+
+- **Read**: chats, threads, search and unread, with names from Contacts and the hidden `attributedBody` text decoded.
+- **Send**: texts and files to people and groups, new conversations and groups, SMS/RCS for Android.
+- **React**: tapback a message (❤️ 👍 👎 😂 ‼️ ❓), confirmed in `chat.db` against the exact message.
+- **Schedule**: send later, from this Mac or an always-on one.
+- **WhatsApp**: list chats and send texts and files through a linked device.
+- **Guardrails**: every write goes through a write mode (`read`, `hitl` with a native approval dialog, or `yolo`), is confirmed in the database rather than trusted, and is logged.
 
 ```text
 $ bluebubble.py chats --limit 2
@@ -12,7 +21,7 @@ $ bluebubble.py chats --limit 2
     me: next week works
 ```
 
-> Not affiliated with [BlueBubbles](https://bluebubbles.app). This tool needs no server and keeps System Integrity Protection on; it uses only `chat.db` and AppleScript.
+> Not affiliated with [BlueBubbles](https://bluebubbles.app). This tool needs no server and keeps System Integrity Protection on; it uses only `chat.db`, AppleScript and (for reactions and group names) Accessibility.
 
 ## Commands
 
@@ -24,10 +33,12 @@ bluebubble.py unread [--limit 30]
 bluebubble.py send   "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
 bluebubble.py send   "<A, B, +15551234567>" "<text>" --new [--name "<group name>"]   # start a group / first text
 bluebubble.py send   "<name|number>" "<text>" --service sms|rcs|imessage   # one person, over that service
+bluebubble.py react  "<who>" love|like|dislike|laugh|emphasize|question [--match "<text>"] [--dry-run]
 bluebubble.py mode   [read|hitl|yolo]                   # show / change write mode
 bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--new [--name N] | --service S] [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
 bluebubble.py schedule setup <target> [--ssh DEST]      # use an always-on Mac as the sender
+bluebubble.py wa     chats|send|link|status|hub ...     # WhatsApp (see below)
 bluebubble.py --json <command> ...                      # structured output for agents
 ```
 
@@ -40,6 +51,15 @@ bluebubble.py send "Grace" "here's the deck" --file ~/Downloads/deck.pdf --file 
 ```
 
 Messages can't read files from most folders (the send fails with error 25), so each file is first copied into `~/Library/Messages/Attachments/bluebubble/`; the copy is kept because the sent message points at it. The approval dialog lists every file. The text goes first, then each file, and each one counts as sent only once its transfer completes in `chat.db`. If an item fails, the rest are not attempted and the log records which ones went out. Limit: 100 MB per file.
+
+### Reactions
+
+```bash
+bluebubble.py react "Grace" love --dry-run                 # shows the message that will get the ❤️
+bluebubble.py react "Grace" laugh --match "that meeting"   # their newest message containing that text
+```
+
+Messages has no AppleScript command for tapbacks, so `react` opens the exact message by its guid (`imessage://open?message-guid=…`), presses Cmd-T and the reaction's number key (1 ❤️, 2 👍, 3 👎, 4 😂, 5 ‼️, 6 ❓). It counts as done only when `chat.db` shows a new reaction from you pointing at that message's guid; if it landed elsewhere, the command fails and says which message. It refuses to repeat a reaction you already gave, because that would remove it. It needs Accessibility and Automation (System Events) for your terminal app. The BlueBubbles server can react without UI scripting, but only through its Private API, which requires disabling SIP.
 
 ## New conversations, group chats and Android
 
