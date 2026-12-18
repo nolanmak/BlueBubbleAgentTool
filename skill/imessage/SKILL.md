@@ -17,6 +17,7 @@ bluebubble.py unread [--limit 30]
 bluebubble.py send "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
 bluebubble.py send "<A, B, +15551234567>" "<text>" --new [--name "<group name>"] [--dry-run]  # new group / first text
 bluebubble.py send "<name|number>" "<text>" --service sms|rcs|imessage  # one person over that service
+bluebubble.py react "<who>" love|like|dislike|laugh|emphasize|question [--match "<text>"] [--dry-run]  # tapback their newest (or matching) message
 bluebubble.py mode [read|hitl|yolo]                  # show / change write mode
 bluebubble.py schedule add "<who>" "<text>" --at "tomorrow 9am|9:30pm|+30m|2026-11-30 09:00" [--new [--name N] | --service S] [--on local|<target>] [--dry-run]
 bluebubble.py schedule list [--on <target>] [--all]  # scheduled texts + their state
@@ -72,6 +73,13 @@ database failure.
 - If `add` says it "may have been queued", run `schedule list` before trying again.
 - To change a scheduled text: cancel it and schedule a new one.
 - Use only the commands above. Never run `schedule remote ...` yourself.
+
+## Reactions (tapbacks)
+- `react` tapbacks the other person's newest message in that chat, or with `--match`, their newest message containing that text. Aliases: heart, thumbsup, thumbsdown, haha, !!, ?.
+- Same write modes, approval dialog (button "React") and sent.log as sending. Always `--dry-run` first: it shows the exact message that will get the reaction.
+- How it works: Messages has no AppleScript for reactions, so it opens that exact message (imessage://open?message-guid=...), presses Cmd-T and the reaction's number key. It needs Accessibility + Automation (System Events) for the terminal app; without them it fails and says so.
+- chat.db is the proof: it reports success only when a new reaction from you points at that message. If it lands on another message, it says so; tell the user to remove it in Messages. Never retry a reaction blindly.
+- Reacting again with the same reaction would remove it, so `react` refuses when you already have that reaction on the message.
 
 ## Send rules
 - Only send when the user asked for that specific message. Dry-run first if the recipient is unclear.

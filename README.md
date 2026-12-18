@@ -24,6 +24,7 @@ bluebubble.py unread [--limit 30]
 bluebubble.py send   "<who>" ["<text>"] [--file PATH ...] [--dry-run]   # gated by write mode
 bluebubble.py send   "<A, B, +15551234567>" "<text>" --new [--name "<group name>"]   # start a group / first text
 bluebubble.py send   "<name|number>" "<text>" --service sms|rcs|imessage   # one person, over that service
+bluebubble.py react  "<who>" love|like|dislike|laugh|emphasize|question [--match "<text>"] [--dry-run]
 bluebubble.py mode   [read|hitl|yolo]                   # show / change write mode
 bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--new [--name N] | --service S] [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
@@ -40,6 +41,15 @@ bluebubble.py send "Grace" "here's the deck" --file ~/Downloads/deck.pdf --file 
 ```
 
 Messages can't read files from most folders (the send fails with error 25), so each file is first copied into `~/Library/Messages/Attachments/bluebubble/`; the copy is kept because the sent message points at it. The approval dialog lists every file. The text goes first, then each file, and each one counts as sent only once its transfer completes in `chat.db`. If an item fails, the rest are not attempted and the log records which ones went out. Limit: 100 MB per file.
+
+### Reactions
+
+```bash
+bluebubble.py react "Grace" love --dry-run                 # shows the message that will get the ❤️
+bluebubble.py react "Grace" laugh --match "that meeting"   # their newest message containing that text
+```
+
+Messages has no AppleScript command for tapbacks, so `react` opens the exact message by its guid (`imessage://open?message-guid=…`), presses Cmd-T and the reaction's number key (1 ❤️, 2 👍, 3 👎, 4 😂, 5 ‼️, 6 ❓). It counts as done only when `chat.db` shows a new reaction from you pointing at that message's guid; if it landed elsewhere, the command fails and says which message. It refuses to repeat a reaction you already gave, because that would remove it. It needs Accessibility and Automation (System Events) for your terminal app. The BlueBubbles server can react without UI scripting, but only through its Private API, which requires disabling SIP.
 
 ## New conversations, group chats and Android
 
