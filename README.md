@@ -1,8 +1,17 @@
 # BlueBubbleAgentTool
 
-Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send them only when you allow it**.
+Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send, react and schedule only when you allow it**. It can also send **WhatsApp** messages and files.
 
-`bluebubble` is a single-file Python CLI plus an agent skill. It reads `~/Library/Messages/chat.db` in read-only mode, resolves names from your macOS Contacts, and sends through Messages.app. There are no dependencies beyond the Python 3 that ships with macOS.
+`bluebubble` is a single-file Python CLI plus an agent skill. It reads `~/Library/Messages/chat.db` in read-only mode, resolves names from your macOS Contacts, and sends through Messages.app. There are no dependencies beyond the Python 3 that ships with macOS (WhatsApp uses a small bundled Go helper).
+
+What it does:
+
+- **Read**: chats, threads, search and unread, with names from Contacts and the hidden `attributedBody` text decoded.
+- **Send**: texts and files to people and groups, new conversations and groups, SMS/RCS for Android.
+- **React**: tapback a message (❤️ 👍 👎 😂 ‼️ ❓), confirmed in `chat.db` against the exact message.
+- **Schedule**: send later, from this Mac or an always-on one.
+- **WhatsApp**: list chats and send texts and files through a linked device.
+- **Guardrails**: every write goes through a write mode (`read`, `hitl` with a native approval dialog, or `yolo`), is confirmed in the database rather than trusted, and is logged.
 
 ```text
 $ bluebubble.py chats --limit 2
@@ -12,7 +21,7 @@ $ bluebubble.py chats --limit 2
     me: next week works
 ```
 
-> Not affiliated with [BlueBubbles](https://bluebubbles.app). This tool needs no server and keeps System Integrity Protection on; it uses only `chat.db` and AppleScript.
+> Not affiliated with [BlueBubbles](https://bluebubbles.app). This tool needs no server and keeps System Integrity Protection on; it uses only `chat.db`, AppleScript and (for reactions and group names) Accessibility.
 
 ## Commands
 
@@ -29,6 +38,7 @@ bluebubble.py mode   [read|hitl|yolo]                   # show / change write mo
 bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--new [--name N] | --service S] [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
 bluebubble.py schedule setup <target> [--ssh DEST]      # use an always-on Mac as the sender
+bluebubble.py wa     chats|send|link|status|hub ...     # WhatsApp (see below)
 bluebubble.py --json <command> ...                      # structured output for agents
 ```
 
@@ -93,6 +103,47 @@ How it behaves:
 - `--new`, `--name` and `--service` work for scheduled texts too: the group is created (and named) when the text sends. With a remote target, the remote Mac resolves the recipients, and its runner's python needs the Accessibility grant to press Send. A remote Mac on an older version refuses these entries, so run `schedule setup <target>` again after updating. Existing guid-addressed entries keep working either way.
 - Text only for now; attachments can't be scheduled.
 
+## WhatsApp
+
+`bluebubble.py wa` sends on WhatsApp through **wa-bridge**, a small Go program in `whatsapp/` built on [whatsmeow](https://github.com/tulir/whatsmeow). It pairs once as a WhatsApp *linked device*, the same way WhatsApp Web does. After that it can send to any chat, and the WhatsApp app doesn't need to be open. Chat names come from the WhatsApp Mac app's local database, read-only.
+
+```bash
+bluebubble.py wa link [--phone +15551234567 | --terminal]   # once: scan the QR code (opens in Preview), or use a pairing code
+bluebubble.py wa status                        # linked? as whom
+bluebubble.py wa chats [--limit 30]            # chats you can send to, with their IDs
+bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
+bluebubble.py wa logout                        # unlink this Mac
+```
+
+- **The same write modes and send log apply.** In `hitl` the dialog says it's a WhatsApp message.
+- **Matching is strict.** The whole chat name must match, ignoring case, emoji and the invisible marks WhatsApp adds to names. If two chats share a name, the send fails and lists their IDs; send by ID instead.
+- **Files.** With text plus files, the text becomes the first file's caption. MP4, JPEG and PNG show inline, and MP3, M4A, AAC and OGG go as audio. Everything else, including `.mov`, goes as a document so it arrives intact.
+- **Confirmation.** A send counts as done once WhatsApp's server accepts it. The bridge stops at the first failure and the CLI lists what already went out, so nothing is sent twice.
+- **Your keys.** The pairing lives in `~/.config/bluebubble/whatsapp/session.db` (owner-only). Anyone with that file can send as you. Unlink with `wa logout`, or from your phone under **Linked devices**.
+
+### Several Macs, one linked device
+
+WhatsApp allows only a few linked devices. To send from several Macs without using more slots, copy one Mac's pairing to the others and let an always-on Mac hold the master keys:
+
+```bash
+bluebubble.py wa hub mini      # on every Mac except the hub: sync keys through the Mac at `ssh mini`
+bluebubble.py wa hub           # show the setting; --off stops syncing
+bluebubble.py wa hub --push    # upload this Mac's keys to the hub and clear its lock (after a failed upload)
+```
+
+The keys change with every message sent (that's how WhatsApp's encryption works). If two Macs send from the same old copy, the second one's messages get through to WhatsApp's server but show as "Waiting for this message". With a hub set, each send:
+
+1. Takes a lock on the hub. On the hub itself, a send takes the same lock locally, so sends never overlap.
+2. Downloads the newest keys.
+3. Sends.
+4. Uploads the keys and unlocks.
+
+- **Hub down:** if the hub can't be reached, nothing is sent.
+- **Failed upload:** if a send works but its keys can't be uploaded, the lock stays on the hub, marked, and every other Mac refuses to send until `wa hub --push` runs on that Mac.
+- **Crashed send:** a lock left by a crash is cleared after 15 minutes.
+
+> **Unofficial client.** whatsmeow isn't made by WhatsApp, and using it breaks WhatsApp's terms. Light personal use is rarely flagged, but WhatsApp can ban accounts that use it. Don't use it for bulk or automated outreach.
+
 ## Write modes
 
 The mode is stored in `~/.config/bluebubble/config.json` and defaults to `hitl`.
@@ -116,6 +167,8 @@ git clone https://github.com/nolanmak/BlueBubbleAgentTool ~/BlueBubbleAgentTool
 ~/BlueBubbleAgentTool/install.sh        # symlinks the skill into ~/.claude/skills (and ~/.codex/skills if present)
 ```
 
+`install.sh` also builds `wa-bridge` if Go is installed (`brew install go`).
+
 Then:
 
 1. **Full Disk Access.** In **System Settings → Privacy & Security → Full Disk Access**, enable the app hosting or launching the agent, such as Ghostty if you launched the agent from that terminal. You may need to quit and reopen the app before retrying.
@@ -137,9 +190,10 @@ The safety gate is a native dialog that only a human can click. That works the s
 
 ```bash
 python3 -m unittest discover -s tests -v
+(cd whatsapp && go test ./...)
 ```
 
-The tests build a synthetic `chat.db` and AddressBook, so they never touch your real messages. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
+The tests build a synthetic `chat.db`, AddressBook and WhatsApp `ChatStorage.sqlite`, and use a fake `wa-bridge`, so they never touch your real messages or WhatsApp account. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK`, `BUBBLE_WA_DB`, `BUBBLE_WA_BRIDGE` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
 
 ## License
 

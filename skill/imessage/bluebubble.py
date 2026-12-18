@@ -8,9 +8,10 @@
   bluebubble.py send   <who> [text] [--file PATH ...] [--new [--name N]] [--service sms|rcs|imessage] [--dry-run]
   bluebubble.py mode   [read|hitl|yolo]             # show / change write mode
   bluebubble.py schedule add|list|cancel|setup|doctor|install-runner|run-due ...
+  bluebubble.py wa chats|send|link|status|logout ... # WhatsApp (see whatsapp/)
   --json on any command for machine output.
 """
-import argparse, datetime as dt, glob, json, os, re, sqlite3, subprocess, sys, time, urllib.parse
+import argparse, datetime as dt, glob, json, os, re, shlex, sqlite3, subprocess, sys, time, urllib.parse
 
 DB = os.path.expanduser(os.environ.get("BUBBLE_DB", "~/Library/Messages/chat.db"))
 AB = os.path.expanduser(os.environ.get("BUBBLE_ADDRESSBOOK", "~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"))
@@ -1144,6 +1145,300 @@ def cmd_send(ctx, a):
         msg += " It may still arrive. Check `bluebubble.py read` before retrying."
     sys.exit(msg)
 
+
+# ---------- WhatsApp (whatsapp/ builds wa-bridge, a linked device on whatsmeow) ----------
+
+WA_DB = os.path.expanduser(os.environ.get(
+    "BUBBLE_WA_DB", "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"))
+WA_BRIDGE = os.path.expanduser(os.environ.get(
+    "BUBBLE_WA_BRIDGE", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bin", "wa-bridge")))
+WA_SEND_TIMEOUT = int(os.environ.get("BUBBLE_WA_SEND_TIMEOUT", "600"))
+WA_SESSION = os.path.expanduser(os.environ.get("BUBBLE_WA_SESSION", os.path.join(CFG_DIR, "whatsapp", "session.db")))
+WA_LOCK_WAIT = float(os.environ.get("BUBBLE_WA_LOCK_WAIT", "120"))
+WA_LOCK_STALE = WA_SEND_TIMEOUT + 300  # a lock older than any send could take was left by a crash
+WA_NOT_LINKED = 3
+INVISIBLE = dict.fromkeys(map(ord, "‎‏‪‫‬‭‮⁦⁧⁨⁩"))
+PHONE_RE = re.compile(r"^\+?[0-9 ()\-.]{7,}$")
+
+
+def wa_chats():
+    """Chats in the WhatsApp Mac app you can send to, newest first."""
+    if not os.path.exists(WA_DB):
+        sys.exit(f"WhatsApp's chat database isn't at {WA_DB}. Is the WhatsApp Mac app installed and signed in?")
+    try:
+        db = sqlite3.connect(f"file:{WA_DB}?mode=ro", uri=True)
+        rows = db.execute("""select ZPARTNERNAME, ZCONTACTJID, ZSESSIONTYPE, ZLASTMESSAGEDATE from ZWACHATSESSION
+            where coalesce(ZREMOVED,0)=0 and ZSESSIONTYPE in (0,1) and ZCONTACTJID is not null
+              and ZCONTACTJID not like '%@broadcast' and ZCONTACTJID!='0@s.whatsapp.net'
+            order by ZLASTMESSAGEDATE desc""").fetchall()
+    except sqlite3.Error as e:
+        sys.exit(f"Can't read WhatsApp's chat database ({e}).")
+    return [{"name": (n or "").translate(INVISIBLE).strip(), "jid": j, "kind": "group" if t == 1 else "person",
+             "last": dt.datetime.fromtimestamp((d or 0) + EPOCH.timestamp()).astimezone().isoformat(timespec="minutes")}
+            for n, j, t, d in rows]
+
+
+def cmd_wa_chats(ctx, a):
+    out = wa_chats()[:a.limit]
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1)); return
+    for c in out:
+        label = c["name"] or "(unnamed group)"
+        print(f"{c['last'][:16].replace('T', ' ')}  {label}  [{c['kind']}]  {c['jid']}")
+
+
+def wa_resolve(who):
+    """Strict: a chat ID, a phone number, or a chat whose whole name matches (ignoring case and emoji)."""
+    if "@" in who:
+        hit = next((c for c in wa_chats() if c["jid"] == who), None)
+        return hit or {"name": who, "jid": who, "kind": "group" if who.endswith("@g.us") else "person"}
+    if PHONE_RE.match(who.strip()):
+        num = "+" + re.sub(r"\D", "", who)
+        return {"name": num, "jid": num, "kind": "person"}
+    hits = [c for c in wa_chats() if c["name"] and loose(c["name"]) == loose(who)]
+    if not hits:
+        sys.exit(f"No WhatsApp chat named '{who}'. Names must match in full; see `bluebubble.py wa chats`.")
+    if len(hits) > 1:
+        opts = "\n  ".join(f"{c['name']}  {c['jid']}" for c in hits)
+        sys.exit(f"'{who}' matches {len(hits)} WhatsApp chats; send to one by its ID:\n  {opts}")
+    return hits[0]
+
+
+def bridge_path():
+    if not os.access(WA_BRIDGE, os.X_OK):
+        sys.exit(f"wa-bridge isn't built ({WA_BRIDGE}). Run ./install.sh in the BlueBubbleAgentTool repo (needs Go).")
+    return WA_BRIDGE
+
+
+class HubError(Exception):
+    pass
+
+
+class WAHub:
+    """One linked device shared by several Macs. Its keys change with every send, so the Mac that
+    sends must start from the newest copy. The hub (an always-on Mac) holds the master copy: a send
+    locks it, downloads the keys, sends, uploads the keys, and unlocks. On the hub itself (no hub
+    set) a send only takes the same lock, so it never overlaps a send from another Mac."""
+
+    def __init__(self, dest):
+        self.dest = dest
+        self.base = '"$HOME/.config/bluebubble/whatsapp"' if dest else shlex.quote(os.path.dirname(WA_SESSION))
+        self.held = False
+
+    def sh(self, script, data=None):
+        cmd = ([*SSH_CMD, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", self.dest, script] if self.dest
+               else ["sh", "-c", script])
+        try:
+            r = subprocess.run(cmd, input=data, capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise HubError(f"Can't reach the WhatsApp key hub ({self.dest}): no answer in 120s.")
+        if self.dest and r.returncode == 255:
+            raise HubError(f"Can't reach the WhatsApp key hub ({self.dest}): "
+                           f"{r.stderr.decode(errors='replace').strip()[-200:]}")
+        return r.returncode, r.stdout, r.stderr.decode(errors="replace").strip()
+
+    def owner(self, upload_failed=False):
+        return json.dumps({"host": os.uname().nodename, "time": time.time(), "upload_failed": upload_failed})
+
+    def acquire(self):
+        b, deadline = self.base, time.time() + WA_LOCK_WAIT
+        while True:
+            rc, out, err = self.sh(f"mkdir -p {b} && mkdir {b}/hub.lock 2>/dev/null && "
+                                   f"printf %s {shlex.quote(self.owner())} > {b}/hub.lock/owner.json && echo ACQUIRED"
+                                   f" || cat {b}/hub.lock/owner.json 2>/dev/null")
+            if out.startswith(b"ACQUIRED"):
+                self.held = True
+                return
+            try:
+                info = json.loads(out)
+            except ValueError:
+                info = {"time": time.time()}  # just created by someone else; owner not written yet
+            if info.get("upload_failed"):
+                raise HubError(f"{info.get('host', 'Another Mac')} sent a WhatsApp message but couldn't upload its "
+                               f"keys, so the hub's keys are out of date. On that Mac, run `bluebubble.py wa hub --push`.")
+            if time.time() - info.get("time", 0) > WA_LOCK_STALE:
+                self.sh(f"rm -rf {b}/hub.lock")
+                continue
+            if time.time() >= deadline:
+                raise HubError(f"another Mac is sending on WhatsApp ({info.get('host', '?')}); try again in a minute.")
+            time.sleep(1)
+
+    def release(self):
+        if self.held:
+            self.sh(f"rm -rf {self.base}/hub.lock")
+            self.held = False
+
+    def pull(self):
+        if not self.dest:
+            return
+        rc, out, err = self.sh(f"cat {self.base}/session.db")
+        if rc != 0 or not out:
+            raise HubError(f"The hub ({self.dest}) has no WhatsApp keys: {err or 'empty'}. "
+                           f"On a linked Mac, run `bluebubble.py wa hub --push`.")
+        os.makedirs(os.path.dirname(WA_SESSION), mode=0o700, exist_ok=True)
+        tmp = WA_SESSION + ".pull"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(out)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, WA_SESSION)
+
+    def push(self):
+        """Upload this Mac's keys. On failure the lock stays, marked, so no Mac sends with stale keys."""
+        if not self.dest:
+            return None
+        with open(WA_SESSION, "rb") as f:
+            data = f.read()
+        b = self.base
+        rc, out, err = self.sh(f"umask 077 && mkdir -p {b} && cat > {b}/session.db.up && "
+                               f"mv {b}/session.db.up {b}/session.db", data)
+        if rc != 0:
+            try:
+                self.sh(f"mkdir -p {b}/hub.lock && printf %s {shlex.quote(self.owner(True))} > {b}/hub.lock/owner.json")
+            except HubError:
+                pass
+            self.held = False  # deliberately left locked
+            return err or f"exit {rc}"
+        return None
+
+
+def wa_hub():
+    return WAHub(load_cfg().get("wa_hub"))
+
+
+def cmd_wa_hub(ctx, a):
+    cur = load_cfg().get("wa_hub")
+    if a.push:
+        if not cur:
+            sys.exit("No hub is set, so there's nothing to push to.")
+        hub = WAHub(cur)
+        try:
+            err = hub.push()
+            if err:
+                sys.exit(f"Couldn't upload the keys to {cur}: {err}")
+            hub.sh(f"rm -rf {hub.base}/hub.lock")
+        except HubError as e:
+            sys.exit(str(e))
+        print(f"Uploaded this Mac's WhatsApp keys to {cur} and cleared its lock.")
+        return
+    if a.off:
+        update_cfg(lambda c: c.pop("wa_hub", None))
+        print("no hub: this Mac's keys are its own")
+        return
+    if a.dest:
+        if not SSH_DEST_RE.match(a.dest):
+            sys.exit(f"Not an ssh destination: {a.dest}")
+        update_cfg(lambda c: c.__setitem__("wa_hub", a.dest))
+        print(f"WhatsApp key hub: {a.dest}. Every send here syncs its keys through it.")
+        return
+    print(f"WhatsApp key hub: {cur}" if cur else "no hub: this Mac's keys are its own (sends still take the local lock)")
+
+
+def run_bridge_synced(cmd):
+    """Run a send with the newest keys. Returns (completed process or None on timeout, push error)."""
+    hub = wa_hub()
+    hub.acquire()
+    try:
+        hub.pull()
+    except HubError:
+        hub.release()
+        raise
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=WA_SEND_TIMEOUT,
+                           env=dict(os.environ, BUBBLE_WA_SESSION=WA_SESSION))
+    except subprocess.TimeoutExpired:
+        r = None
+    push_err = hub.push()  # even after a failure: the keys may have moved
+    if push_err is None:
+        hub.release()
+    return r, push_err
+
+
+def cmd_wa_send(ctx, a):
+    mode = get_mode()
+    base = {"action": "send", "channel": "whatsapp", "mode": mode, "who": a.who}
+    if mode == "read":
+        log_attempt(**base, status="refused", detail="read mode")
+        sys.exit("Write mode is 'read': sending is disabled. The user can enable it with `bluebubble.py mode hitl`.")
+    files = []
+    for f in a.file or []:
+        f = os.path.abspath(os.path.expanduser(f))
+        if not os.path.isfile(f):
+            sys.exit(f"Not a file: {f}")
+        files.append((f, os.path.getsize(f)))
+    text = (a.text or "").replace("\\n", "\n")
+    if not text.strip() and not files:
+        sys.exit("Refusing to send an empty message.")
+    chat = wa_resolve(a.who)
+    kind = "WhatsApp group" if chat["kind"] == "group" else "WhatsApp"
+    base.update(to=chat["name"], jid=chat["jid"], text=text, files=[f for f, _ in files])
+    lines = [f"To: {chat['name']} ({kind})  {chat['jid']}", ""]
+    if text.strip():
+        lines.append(text + ("   (caption on the first file)" if files else ""))
+    lines += [f"📎 {os.path.basename(f)} ({human_size(n)})" for f, n in files]
+    summary = "\n".join(lines)
+    if a.dry_run:
+        print(f"[dry-run, mode={mode}] would send ->\n{summary}"); return
+    bridge = bridge_path()
+    if mode == "hitl":
+        status, detail = human_confirm("Claude wants to send a WhatsApp message", summary)
+        if status != "approved":
+            log_attempt(**base, status=status, detail=detail, dialog_s=human_confirm.elapsed)
+            sys.exit(f"Not sent: approval dialog {status}{': ' + detail if detail else ''}.")
+    cmd = [bridge, "send", "--to", chat["jid"]]
+    if text.strip():
+        cmd += ["--text", text]
+    for f, _ in files:
+        cmd += ["--file", f]
+    try:
+        r, push_err = run_bridge_synced(cmd)
+    except HubError as e:
+        log_attempt(**base, status="hub_error", detail=str(e))
+        sys.exit(f"Not sent: {e}")
+    hub_note = ("" if not push_err else
+                f" The keys couldn't be uploaded to the hub ({load_cfg().get('wa_hub')}): {push_err}. "
+                f"No other Mac can send on WhatsApp until you run `bluebubble.py wa hub --push` on this Mac.")
+    if r is None:
+        log_attempt(**base, status="unconfirmed", detail=f"timeout {WA_SEND_TIMEOUT}s", hub_error=push_err)
+        sys.exit(f"wa-bridge timed out after {WA_SEND_TIMEOUT}s. Some of it may have gone out; "
+                 f"check WhatsApp before retrying.{hub_note}")
+    results = []
+    for line in r.stdout.splitlines():
+        try:
+            results.append(json.loads(line))
+        except ValueError:
+            pass
+    sent = [x["item"] for x in results if x.get("status") == "sent"]
+    if r.returncode == WA_NOT_LINKED:
+        log_attempt(**base, status="not_linked", detail=r.stderr.strip())
+        sys.exit("WhatsApp isn't linked on this Mac. The user must run `bluebubble.py wa link` once "
+                 "and scan the QR code with their phone (or use --phone for a pairing code).")
+    if r.returncode == 0 and results and len(sent) == len(results):
+        log_attempt(**base, status="sent", items=results, hub_error=push_err)
+        if push_err:
+            sys.exit(f"The message was sent to {chat['name']} ({', '.join(sent)}).{hub_note}")
+        print(f"Sent to {chat['name']} on WhatsApp (accepted by WhatsApp's server): {', '.join(sent)}.")
+        return
+    failed = next((x for x in results if x.get("status") == "failed"), None)
+    done = {x["item"] for x in results}
+    names = (["text"] if text.strip() and not files else []) + [os.path.basename(f) for f, _ in files]
+    skipped = [n for n in names if n not in done]
+    detail = f"{failed['item']}: {failed.get('error', '')}" if failed else (r.stderr.strip() or f"exit {r.returncode}")
+    log_attempt(**base, status="failed", items=results, skipped=skipped, detail=detail, hub_error=push_err)
+    sys.exit(f"Failed: {detail}."
+             + (f" Already sent: {', '.join(sent)}. Don't resend those." if sent else "")
+             + (f" Not attempted: {', '.join(skipped)}." if skipped else "") + hub_note)
+
+
+def cmd_wa_passthrough(ctx, a):
+    """link / status / logout run the bridge in this terminal (link shows a QR code)."""
+    args = []
+    if a.wcmd == "link" and a.phone:
+        args = ["--phone", a.phone]
+    elif a.wcmd == "link" and not a.terminal:
+        args = ["--qr-image", os.path.join(CFG_DIR, "whatsapp", "link-qr.png")]
+    r = subprocess.run([bridge_path(), a.wcmd, *args], env=dict(os.environ, BUBBLE_WA_SESSION=WA_SESSION))
+    raise SystemExit(r.returncode)
 
 # ---------- tapback reactions ----------
 # Messages' AppleScript has no reaction command, so `react` drives the app the way a person would:
@@ -2285,10 +2580,26 @@ def main():
     si = ssp.add_parser("install-runner"); si.add_argument("--python")
     srd = ssp.add_parser("run-due")
     sr = ssp.add_parser("remote"); sr.add_argument("op", choices=("preview", "enqueue", "list", "cancel", "doctor"))
-    for x in (c, r, s, u, w, rx, mo, sa, sl, sx, su, sd, si, srd, sr):
+    wa = sp.add_parser("wa", help="WhatsApp: list chats and send through a linked device")
+    wsp = wa.add_subparsers(dest="wcmd", required=True, metavar="{chats,send,link,status,logout}")
+    wc = wsp.add_parser("chats"); wc.add_argument("--limit", type=int, default=30)
+    ws = wsp.add_parser("send"); ws.add_argument("who"); ws.add_argument("text", nargs="?", default="")
+    ws.add_argument("--file", action="append", metavar="PATH", help="attach a file (repeatable); text becomes its caption")
+    ws.add_argument("--dry-run", action="store_true")
+    wl = wsp.add_parser("link", help="pair once; the QR code opens as an image")
+    wl.add_argument("--phone", help="pair with a code for this number instead of a QR code")
+    wl.add_argument("--terminal", action="store_true", help="print the QR code in the terminal instead")
+    wsp.add_parser("status"); wsp.add_parser("logout")
+    wh = wsp.add_parser("hub", help="share one linked device across Macs through an always-on one")
+    wh.add_argument("dest", nargs="?", help="ssh destination of the hub, e.g. mini")
+    wh.add_argument("--off", action="store_true", help="stop syncing through a hub")
+    wh.add_argument("--push", action="store_true", help="upload this Mac's keys to the hub and clear its lock")
+    for x in (c, r, s, u, w, rx, mo, sa, sl, sx, su, sd, si, srd, sr, wc, ws):
         x.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     a = p.parse_args()
-    if a.cmd == "schedule":
+    if a.cmd == "wa":
+        fn = {"chats": cmd_wa_chats, "send": cmd_wa_send, "hub": cmd_wa_hub}.get(a.wcmd, cmd_wa_passthrough)
+    elif a.cmd == "schedule":
         fn = {"add": cmd_schedule_add, "list": cmd_schedule_list, "cancel": cmd_schedule_cancel,
               "setup": cmd_schedule_setup, "doctor": cmd_schedule_doctor, "install-runner": cmd_schedule_install_runner,
               "run-due": cmd_schedule_run_due, "remote": cmd_schedule_remote}[a.scmd]

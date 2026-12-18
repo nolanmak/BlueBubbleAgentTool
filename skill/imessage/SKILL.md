@@ -1,6 +1,6 @@
 ---
 name: imessage
-description: Read and (when allowed) send the user's iMessages/SMS on this Mac — list recent chats, read a conversation, search message text, show unread, send a text. Use when the user asks what someone texted, to catch up on a thread, find a message, check unread texts, or text someone.
+description: Read and (when allowed) send the user's iMessages/SMS on this Mac, and send WhatsApp messages and files — list recent chats, read a conversation, search message text, show unread, send a text, post a file or video to a WhatsApp chat or group. Use when the user asks what someone texted, to catch up on a thread, find a message, check unread texts, text someone, or send something on WhatsApp.
 ---
 
 # iMessage
@@ -92,3 +92,18 @@ database failure.
 - Output is oldest → newest; newlines shown as `⏎`. Tapbacks are hidden.
 - Don't paste message content into external services without asking.
 - Quote only what's needed when answering; this is private data.
+
+## WhatsApp (`bluebubble.py wa ...`)
+```bash
+bluebubble.py wa chats [--limit 30]        # chats you can send to: name, [group|person], chat ID
+bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
+bluebubble.py wa status                    # is WhatsApp linked on this Mac
+```
+- Sends go through wa-bridge, a linked device (like WhatsApp Web). The same write modes, approval dialog and sent.log apply.
+- Names must match a chat's whole name (case, emoji and invisible marks ignored). If two chats share a name, the error lists their IDs: ask the user which one, then send by ID.
+- With files, the text becomes the first file's caption. `.mov` goes as a document; convert to MP4 first if it should play inline.
+- "Not linked": linking needs the user's phone. Only when the user asks, run `bluebubble.py wa link` in the background: the QR code opens in Preview (a terminal QR is too tall to see whole), and the user scans it under WhatsApp > Settings > Linked devices. `--phone +1...` gives a pairing code instead. Never run `logout` unless asked.
+- A failure lists what already went out. Don't resend those.
+- Always `--dry-run` first for groups. A WhatsApp group can have 100+ people.
+- Several Macs can share one linked device through a key hub (`wa hub`). Never copy `~/.config/bluebubble/whatsapp/session.db` between Macs yourself. The keys change on every send, and a stale copy makes messages arrive as "Waiting for this message".
+- "another Mac is sending": wait a minute and try once more. "couldn't upload its keys": tell the user to run `bluebubble.py wa hub --push` on the Mac named in the error. Don't send from another Mac meanwhile.
