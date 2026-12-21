@@ -1,6 +1,6 @@
 # BlueBubbleAgentTool
 
-Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send, react and schedule only when you allow it**. It can also send **WhatsApp** messages and files.
+Let Claude Code (or Codex, or any agent with a shell) **read your iMessages** on macOS, and **send, react and schedule only when you allow it**. It can also **read and search WhatsApp** chats and send WhatsApp messages and files.
 
 `bluebubble` is a single-file Python CLI plus an agent skill. It reads `~/Library/Messages/chat.db` in read-only mode, resolves names from your macOS Contacts, and sends through Messages.app. There are no dependencies beyond the Python 3 that ships with macOS (WhatsApp uses a small bundled Go helper).
 
@@ -10,7 +10,7 @@ What it does:
 - **Send**: texts and files to people and groups, new conversations and groups, SMS/RCS for Android.
 - **React**: tapback a message (❤️ 👍 👎 😂 ‼️ ❓), confirmed in `chat.db` against the exact message.
 - **Schedule**: send later, from this Mac or an always-on one.
-- **WhatsApp**: list chats and send texts and files through a linked device.
+- **WhatsApp**: read and search chats with sender names, and send texts and files through a linked device.
 - **Guardrails**: every write goes through a write mode (`read`, `hitl` with a native approval dialog, or `yolo`), is confirmed in the database rather than trusted, and is logged.
 
 ```text
@@ -38,7 +38,7 @@ bluebubble.py mode   [read|hitl|yolo]                   # show / change write mo
 bluebubble.py schedule add "<who>" "<text>" --at "<time>" [--new [--name N] | --service S] [--on <target>] [--dry-run]
 bluebubble.py schedule list|cancel <id>|doctor [--on <target>]
 bluebubble.py schedule setup <target> [--ssh DEST]      # use an always-on Mac as the sender
-bluebubble.py wa     chats|send|link|status|hub ...     # WhatsApp (see below)
+bluebubble.py wa     chats|read|search|send|link|status|hub ...     # WhatsApp (see below)
 bluebubble.py --json <command> ...                      # structured output for agents
 ```
 
@@ -105,18 +105,23 @@ How it behaves:
 
 ## WhatsApp
 
-`bluebubble.py wa` sends on WhatsApp through **wa-bridge**, a small Go program in `whatsapp/` built on [whatsmeow](https://github.com/tulir/whatsmeow). It pairs once as a WhatsApp *linked device*, the same way WhatsApp Web does. After that it can send to any chat, and the WhatsApp app doesn't need to be open. Chat names come from the WhatsApp Mac app's local database, read-only.
+`bluebubble.py wa` sends on WhatsApp through **wa-bridge**, a small Go program in `whatsapp/` built on [whatsmeow](https://github.com/tulir/whatsmeow). It pairs once as a WhatsApp *linked device*, the same way WhatsApp Web does. After that it can send to any chat, and the WhatsApp app doesn't need to be open. Reading doesn't use the bridge: chats and messages come from the WhatsApp Mac app's local database, read-only.
 
 ```bash
 bluebubble.py wa link [--phone +15551234567 | --terminal]   # once: scan the QR code (opens in Preview), or use a pairing code
 bluebubble.py wa status                        # linked? as whom
 bluebubble.py wa chats [--limit 30]            # chats you can send to, with their IDs
+bluebubble.py wa read "<chat name|chat ID>" [--limit 50] [--since 7d|2026-11-01]
+bluebubble.py wa search "<text>" [--who "<chat>"] [--since 30d] [--limit 30]
 bluebubble.py wa send "<chat name|chat ID|+phone>" ["<text>"] [--file PATH ...] [--dry-run]
 bluebubble.py wa logout                        # unlink this Mac
 ```
 
+- **Reading.** `wa read` and `wa search` show what the WhatsApp Mac app has synced to this Mac, oldest first, in the same format as the iMessage commands. Any part of a chat's name finds it; if several chats match, they are listed and nothing is merged. A group you left is readable by its ID.
+- **Sender names.** A name you saved in your contacts wins, then the display name the person chose on WhatsApp, then their phone number. Someone with no name and a hidden number shows as a WhatsApp ID (`…@lid`). `@mentions` are turned into names the same way.
+- **Media.** Photos, videos, voice messages, documents and stickers show as a tag such as `[image]` after any caption. `--json` adds the file's path when WhatsApp has downloaded it to this Mac. Joins, renames, polls, calls and reactions aren't shown.
 - **The same write modes and send log apply.** In `hitl` the dialog says it's a WhatsApp message.
-- **Matching is strict.** The whole chat name must match, ignoring case, emoji and the invisible marks WhatsApp adds to names. If two chats share a name, the send fails and lists their IDs; send by ID instead.
+- **Matching for sends is strict.** The whole chat name must match, ignoring case, emoji and the invisible marks WhatsApp adds to names. If two chats share a name, the send fails and lists their IDs; send by ID instead.
 - **Files.** With text plus files, the text becomes the first file's caption. MP4, JPEG and PNG show inline, and MP3, M4A, AAC and OGG go as audio. Everything else, including `.mov`, goes as a document so it arrives intact.
 - **Confirmation.** A send counts as done once WhatsApp's server accepts it. The bridge stops at the first failure and the CLI lists what already went out, so nothing is sent twice.
 - **Your keys.** The pairing lives in `~/.config/bluebubble/whatsapp/session.db` (owner-only). Anyone with that file can send as you. Unlink with `wa logout`, or from your phone under **Linked devices**.
@@ -193,7 +198,7 @@ python3 -m unittest discover -s tests -v
 (cd whatsapp && go test ./...)
 ```
 
-The tests build a synthetic `chat.db`, AddressBook and WhatsApp `ChatStorage.sqlite`, and use a fake `wa-bridge`, so they never touch your real messages or WhatsApp account. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK`, `BUBBLE_WA_DB`, `BUBBLE_WA_BRIDGE` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
+The tests build a synthetic `chat.db`, AddressBook and WhatsApp `ChatStorage.sqlite` and `ContactsV2.sqlite`, and use a fake `wa-bridge`, so they never touch your real messages or WhatsApp account. Set `BUBBLE_DB`, `BUBBLE_ADDRESSBOOK`, `BUBBLE_WA_DB`, `BUBBLE_WA_CONTACTS`, `BUBBLE_WA_BRIDGE` and `BUBBLE_CONFIG_DIR` to point the CLI somewhere else.
 
 ## License
 
