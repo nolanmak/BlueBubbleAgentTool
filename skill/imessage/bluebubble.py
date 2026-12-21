@@ -8,7 +8,7 @@
   bluebubble.py send   <who> [text] [--file PATH ...] [--new [--name N]] [--service sms|rcs|imessage] [--dry-run]
   bluebubble.py mode   [read|hitl|yolo]             # show / change write mode
   bluebubble.py schedule add|list|cancel|setup|doctor|install-runner|run-due ...
-  bluebubble.py wa chats|send|link|status|logout ... # WhatsApp (see whatsapp/)
+  bluebubble.py wa chats|read|search|send|link|status|logout ... # WhatsApp (see whatsapp/)
   --json on any command for machine output.
 """
 import argparse, datetime as dt, glob, json, os, re, shlex, sqlite3, subprocess, sys, time, urllib.parse
@@ -1150,6 +1150,8 @@ def cmd_send(ctx, a):
 
 WA_DB = os.path.expanduser(os.environ.get(
     "BUBBLE_WA_DB", "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"))
+WA_CONTACTS = os.path.expanduser(os.environ.get(
+    "BUBBLE_WA_CONTACTS", os.path.join(os.path.dirname(WA_DB), "ContactsV2.sqlite")))
 WA_BRIDGE = os.path.expanduser(os.environ.get(
     "BUBBLE_WA_BRIDGE", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bin", "wa-bridge")))
 WA_SEND_TIMEOUT = int(os.environ.get("BUBBLE_WA_SEND_TIMEOUT", "600"))
@@ -1161,12 +1163,16 @@ INVISIBLE = dict.fromkeys(map(ord, "‎‏‪‫‬‭‮⁦⁧⁨⁩"))
 PHONE_RE = re.compile(r"^\+?[0-9 ()\-.]{7,}$")
 
 
-def wa_chats():
-    """Chats in the WhatsApp Mac app you can send to, newest first."""
+def wa_connect():
     if not os.path.exists(WA_DB):
         sys.exit(f"WhatsApp's chat database isn't at {WA_DB}. Is the WhatsApp Mac app installed and signed in?")
+    return sqlite3.connect(f"file:{WA_DB}?mode=ro", uri=True)
+
+
+def wa_chats():
+    """Chats in the WhatsApp Mac app you can send to, newest first."""
+    db = wa_connect()
     try:
-        db = sqlite3.connect(f"file:{WA_DB}?mode=ro", uri=True)
         rows = db.execute("""select ZPARTNERNAME, ZCONTACTJID, ZSESSIONTYPE, ZLASTMESSAGEDATE from ZWACHATSESSION
             where coalesce(ZREMOVED,0)=0 and ZSESSIONTYPE in (0,1) and ZCONTACTJID is not null
               and ZCONTACTJID not like '%@broadcast' and ZCONTACTJID!='0@s.whatsapp.net'
@@ -1202,6 +1208,130 @@ def wa_resolve(who):
         opts = "\n  ".join(f"{c['name']}  {c['jid']}" for c in hits)
         sys.exit(f"'{who}' matches {len(hits)} WhatsApp chats; send to one by its ID:\n  {opts}")
     return hits[0]
+
+
+# ---------- WhatsApp reading (the WhatsApp Mac app's own database, read-only) ----------
+
+WA_SYSTEM_TYPES = (6, 10)  # joins, renames, "messages are encrypted": nobody said these
+WA_MEDIA = {1: "image", 2: "video", 3: "voice message", 4: "contact", 5: "location", 8: "document", 11: "gif",
+            15: "sticker"}
+WA_MSG_SQL = """select m.Z_PK, m.ZMESSAGEDATE, m.ZISFROMME, m.ZTEXT, m.ZMESSAGETYPE, m.ZFROMJID, g.ZMEMBERJID,
+      s.ZPARTNERNAME, s.ZCONTACTJID, s.ZSESSIONTYPE, mi.ZTITLE, mi.ZMEDIALOCALPATH, mi.ZVCARDSTRING, mi.ZFILESIZE
+    from ZWAMESSAGE m join ZWACHATSESSION s on s.Z_PK = m.ZCHATSESSION
+    left join ZWAGROUPMEMBER g on g.Z_PK = m.ZGROUPMEMBER
+    left join ZWAMEDIAITEM mi on mi.Z_PK = m.ZMEDIAITEM
+    where s.ZSESSIONTYPE in (0,1) and m.ZMESSAGETYPE not in (6,10)"""
+
+
+def wa_clean(name):
+    return (name or "").translate(INVISIBLE).strip()
+
+
+def wa_names(db):
+    """WhatsApp ID -> name. A name you saved wins over the display name the person chose."""
+    names = {}
+
+    def learn(db, sql):
+        try:
+            for jid, name in db.execute(sql):
+                if jid and wa_clean(name):
+                    names[jid] = wa_clean(name)
+        except sqlite3.Error:
+            pass  # older or newer WhatsApp without this table: fall back to what the others give
+
+    learn(db, "select ZJID, ZPUSHNAME from ZWAPROFILEPUSHNAME")
+    learn(db, "select ZMEMBERJID, ZCONTACTNAME from ZWAGROUPMEMBER")
+    if os.path.exists(WA_CONTACTS):
+        try:
+            ab = sqlite3.connect(f"file:{WA_CONTACTS}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return names
+        learn(ab, "select ZLID, ZFULLNAME from ZWAADDRESSBOOKCONTACT")
+        learn(ab, "select ZWHATSAPPID, ZFULLNAME from ZWAADDRESSBOOKCONTACT")
+    return names
+
+
+def wa_name(names, jid):
+    if not jid:
+        return "unknown"
+    if jid in names:
+        return names[jid]
+    num, _, server = jid.partition("@")
+    return "+" + num if server == "s.whatsapp.net" and num.isdigit() else jid
+
+
+def wa_row_to_msg(names, r, media_root):
+    pk, date, from_me, text, mtype, from_jid, member_jid, partner, chat_jid, stype, title, path, mime, size = r
+    text = (text or title or "").strip()
+    text = re.sub(r"@(\d{5,})", lambda m: "@" + next(
+        (names[j] for j in (m[1] + "@lid", m[1] + "@s.whatsapp.net") if j in names), m[1]), text)
+    if mtype in WA_MEDIA:
+        text = f"{text} [{WA_MEDIA[mtype]}]".strip()
+    elif mtype == 14 and not text:
+        text = "[deleted message]"
+    if not text:
+        return None  # polls, calls and other kinds this reader doesn't understand
+    chat = wa_clean(partner) or chat_jid
+    if from_me:
+        who = "me"
+    elif stype == 1:
+        who = wa_name(names, member_jid or (from_jid if from_jid != chat_jid else None))
+    else:
+        who = wa_clean(partner) or wa_name(names, chat_jid)
+    t = dt.datetime.fromtimestamp((date or 0) + EPOCH.timestamp()).astimezone()
+    msg = {"id": pk, "time": t.isoformat(timespec="minutes"), "from": who, "chat": chat, "text": text}
+    if path:
+        msg["attachments"] = [{"name": os.path.basename(path), "path": os.path.join(media_root, path),
+                               "mime": mime if mtype != 4 else None, "bytes": size}]
+    return msg
+
+
+def wa_read_chat(who):
+    """A chat to read: its ID, its whole name, or (unlike sending) any part of its name."""
+    if "@" in who:
+        return who
+    chats = [c for c in wa_chats() if c["name"]]
+    q = loose(who)
+    hits = [c for c in chats if loose(c["name"]) == q] or [c for c in chats if q and q in loose(c["name"])]
+    if not hits:
+        sys.exit(f"No WhatsApp chat matches '{who}'. See `bluebubble.py wa chats`.")
+    if len(hits) > 1:
+        opts = "\n  ".join(f"{c['name']}  {c['jid']}" for c in hits)
+        sys.exit(f"'{who}' matches {len(hits)} WhatsApp chats; narrow the name or read one by its ID:\n  {opts}")
+    return hits[0]["jid"]
+
+
+def wa_messages(a, who, needle=None):
+    where, params = "", []
+    if who:
+        where += " and s.ZCONTACTJID = ?"; params.append(wa_read_chat(who))
+    since = since_to_apple(a.since)
+    if since:
+        where += " and m.ZMESSAGEDATE >= ?"; params.append(since / 1e9)
+    db = wa_connect()
+    media_root = os.path.join(os.path.dirname(WA_DB), "Message")
+    out = []
+    try:
+        names = wa_names(db)
+        for r in db.execute(WA_MSG_SQL + where + " order by m.ZMESSAGEDATE desc, m.Z_PK desc", params):
+            if len(out) >= a.limit:
+                break
+            if needle and needle not in f"{r[3] or ''} {r[10] or ''}".casefold():
+                continue
+            msg = wa_row_to_msg(names, r, media_root)
+            if msg:
+                out.append(msg)
+    except sqlite3.Error as e:
+        sys.exit(f"Can't read WhatsApp's chat database ({e}).")
+    return list(reversed(out))
+
+
+def cmd_wa_read(ctx, a):
+    print_msgs(wa_messages(a, a.who), a.json)
+
+
+def cmd_wa_search(ctx, a):
+    print_msgs(wa_messages(a, a.who, a.text.casefold()), a.json)
 
 
 def bridge_path():
@@ -2580,9 +2710,11 @@ def main():
     si = ssp.add_parser("install-runner"); si.add_argument("--python")
     srd = ssp.add_parser("run-due")
     sr = ssp.add_parser("remote"); sr.add_argument("op", choices=("preview", "enqueue", "list", "cancel", "doctor"))
-    wa = sp.add_parser("wa", help="WhatsApp: list chats and send through a linked device")
-    wsp = wa.add_subparsers(dest="wcmd", required=True, metavar="{chats,send,link,status,logout}")
+    wa = sp.add_parser("wa", help="WhatsApp: read and search chats, and send through a linked device")
+    wsp = wa.add_subparsers(dest="wcmd", required=True, metavar="{chats,read,search,send,link,status,logout}")
     wc = wsp.add_parser("chats"); wc.add_argument("--limit", type=int, default=30)
+    wr = wsp.add_parser("read"); wr.add_argument("who"); wr.add_argument("--limit", type=int, default=50); wr.add_argument("--since")
+    wq = wsp.add_parser("search"); wq.add_argument("text"); wq.add_argument("--who"); wq.add_argument("--limit", type=int, default=30); wq.add_argument("--since")
     ws = wsp.add_parser("send"); ws.add_argument("who"); ws.add_argument("text", nargs="?", default="")
     ws.add_argument("--file", action="append", metavar="PATH", help="attach a file (repeatable); text becomes its caption")
     ws.add_argument("--dry-run", action="store_true")
@@ -2594,11 +2726,12 @@ def main():
     wh.add_argument("dest", nargs="?", help="ssh destination of the hub, e.g. mini")
     wh.add_argument("--off", action="store_true", help="stop syncing through a hub")
     wh.add_argument("--push", action="store_true", help="upload this Mac's keys to the hub and clear its lock")
-    for x in (c, r, s, u, w, rx, mo, sa, sl, sx, su, sd, si, srd, sr, wc, ws):
+    for x in (c, r, s, u, w, rx, mo, sa, sl, sx, su, sd, si, srd, sr, wc, wr, wq, ws):
         x.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     a = p.parse_args()
     if a.cmd == "wa":
-        fn = {"chats": cmd_wa_chats, "send": cmd_wa_send, "hub": cmd_wa_hub}.get(a.wcmd, cmd_wa_passthrough)
+        fn = {"chats": cmd_wa_chats, "read": cmd_wa_read, "search": cmd_wa_search, "send": cmd_wa_send,
+              "hub": cmd_wa_hub}.get(a.wcmd, cmd_wa_passthrough)
     elif a.cmd == "schedule":
         fn = {"add": cmd_schedule_add, "list": cmd_schedule_list, "cancel": cmd_schedule_cancel,
               "setup": cmd_schedule_setup, "doctor": cmd_schedule_doctor, "install-runner": cmd_schedule_install_runner,
